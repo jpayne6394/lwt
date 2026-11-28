@@ -585,10 +585,15 @@ async function authenticateEmersonPage(input: { username: string; password: stri
       if (submissionChallenge) throw new SupplierAdapterError(input.supplierId, submissionChallenge, "Emerson account verification is required");
       assertAccountUrl();
       progress("press_sign_in");
+      const formBeforeSubmit = await accountPage.locator("body").innerText({ timeout: 2_000 }).catch(() => undefined);
+      const beforeLines = new Set(formBeforeSubmit?.split(/\r?\n/).map(line => line.trim()));
+      const initialAlerts = new Set(await readEmersonFormAlerts(accountPage));
+      let sawChangedForm = false;
+      let onLoginDocument = true;
       const signInTraffic = { supplierWrites: 0, responses: 0, httpErrors: 0, networkFailures: 0 };
       const replyChecks: Promise<void>[] = [];
       let replyIssue: SupplierAuthIssue | undefined;
-      const isSupplierWrite = (request: import("playwright").Request) => request.method() === "POST"
+      const isSupplierWrite = (request: import("playwright").Request) => onLoginDocument && request.method() === "POST"
         && ["emersonecologics.com", "www.emersonecologics.com"].includes(new URL(request.url()).hostname);
       accountPage.on("request", request => { if (isSupplierWrite(request)) signInTraffic.supplierWrites++; });
       accountPage.on("response", response => {
@@ -622,7 +627,21 @@ async function authenticateEmersonPage(input: { username: string; password: stri
         const accountVisible = await verifyAccount();
         if (accountVisible) { accountVerified = true; break; }
         const text = await accountPage.locator("body").innerText({ timeout: 2_000 }).catch(() => "");
-        if (/invalid (?:email|username|password|credentials)|incorrect (?:email|username|password|credentials)|(?:email|username) and password (?:do not|don.t) match/i.test(text)) {
+        const newLines = text.split(/\r?\n/).map(line => line.trim()).filter(line => line && !beforeLines.has(line));
+        const newAlerts = (await readEmersonFormAlerts(accountPage)).filter(alert => !initialAlerts.has(alert));
+        sawChangedForm ||= newLines.length > 0;
+        const notice = emersonSubmittedFormNotice([...newAlerts, ...(formBeforeSubmit === undefined ? [] : newLines)].join(" "));
+        if (notice || newAlerts.length) {
+          const reason = notice ?? "unrecognized_alert";
+          console.info("[supplier-sign-in] Visible form feedback", reason);
+          const issue = reason === "credentials_rejected" ? "credentials_rejected"
+            : reason === "field_validation" ? "login_form_unavailable"
+            : reason === "two_factor_required" ? "mfa_required"
+            : reason === "verification_required" || reason === "account_locked" ? "challenge_required" : "login_confirmation_missing";
+          const kind = issue === "challenge_required" ? "verification_required" : issue === "mfa_required" ? "two_factor_required" : "login_failed";
+          throw new SupplierAdapterError(input.supplierId, kind, "Emerson displayed a sign-in notice", issue);
+        }
+        if (emersonLoginPageErrorCategory(text) === "credentials_rejected") {
           throw new SupplierAdapterError(input.supplierId, "login_failed", "Emerson rejected the saved account", "credentials_rejected");
         }
         await new Promise((resolve) => setTimeout(resolve, 250));
@@ -636,6 +655,11 @@ async function authenticateEmersonPage(input: { username: string; password: stri
         !signInTraffic.httpErrors && !signInTraffic.networkFailures) {
         // The login document can stay open after a response. Check the normal storefront in the
         // same session, without resubmitting credentials. A public catalog never proves login.
+        onLoginDocument = false;
+        console.info("[supplier-sign-in] Login form before storefront check", {
+          visibleFormChanged: sawChangedForm, formReadable: formBeforeSubmit !== undefined,
+          submitResponses: signInTraffic.responses, httpErrors: signInTraffic.httpErrors,
+        });
         progress("account_observation");
         const destination = new URL("/shop", accountPage.url()).href;
         // Unload the heavy login document before loading the catalog. A second renderer can
@@ -863,6 +887,31 @@ async function observeEmersonLoginReply(response: import("playwright").Response)
   if (emersonChallengeCode(message) || /(?:captcha|recaptcha|bot protection|access denied|rate limit)/i.test(message)) return "challenge_required";
   if (emersonLoginPageErrorCategory(message) === "credentials_rejected" || /invalid (?:login )?credentials|password.*incorrect/i.test(message)) return "credentials_rejected";
   if (messages.length) return "login_confirmation_missing";
+}
+
+async function readEmersonFormAlerts(page: import("playwright").Page): Promise<string[]> {
+  const messages: string[] = [];
+  for (const alert of (await page.locator('[role="alert"], [aria-live="assertive"]').all()).slice(0, 8)) {
+    if (await alert.isVisible().catch(() => false)) {
+      const text = await alert.innerText({ timeout: 1_000 }).catch(() => "");
+      if (text.trim()) messages.push(text.trim());
+    }
+  }
+  return messages;
+}
+
+// Compare only feedback shown by the form. Never record its text, field values or account identifiers.
+function emersonSubmittedFormNotice(text: string) {
+  const message = text.replace(/[’‘]/g, "'").replace(/\s+/g, " ").trim();
+  if (!message) return;
+  const challenge = emersonChallengeCode(message);
+  if (challenge) return challenge;
+  if (/\b(?:captcha|recaptcha|security check|human verification)\b.{0,45}\b(?:failed|unsuccessful|expired|could not|was not|not valid|invalid|required|error)|(?:failed|unable) to verify (?:that )?you(?:'re| are) (?:a )?human|access (?:has been )?(?:denied|blocked)|too many (?:failed )?(?:requests|attempts|login|sign.in)/i.test(message)) return "verification_required";
+  if (/(?:account|sign.in) (?:is |has been |was )?(?:temporarily )?(?:locked|suspended|disabled)/i.test(message)) return "account_locked";
+  if (/(?:must|need to|required to) (?:reset|update|change) your password|password (?:reset (?:is )?required|has expired)|reset your password (?:before|to (?:continue|sign in|log in))/i.test(message)) return "password_reset_required";
+  if (/(?:credentials|password|email (?:address )?(?:or|and) password) (?:are |is |was |were )?(?:invalid|incorrect|wrong)|invalid (?:login|sign.in)(?: credentials)?|(?:couldn.t|could not|unable to) find (?:an? |your )?account/i.test(message)) return "credentials_rejected";
+  const known = emersonLoginPageErrorCategory(message);
+  return known === "none" ? undefined : known;
 }
 
 export function emersonLoginPageErrorCategory(text: string): "none" | "credentials_rejected" | "field_validation" | "generic_provider_error"

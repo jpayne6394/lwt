@@ -765,3 +765,21 @@ test("a successful reply can prove the account in the same storefront when the f
     "goto:https://emersonecologics.com/login", "goto:about:blank", "goto:https://www.emersonecologics.com/shop",
   ]);
 });
+
+test("visible submit feedback is classified on the login screen before leaving it", async ctx => {
+  for (const [afterText, issue] of [
+    ["Your password has expired. Reset your password before signing in.", "login_confirmation_missing"],
+    ["This account has been temporarily locked.", "challenge_required"],
+    ["Your email or password is incorrect.", "credentials_rejected"],
+    ["The security check failed. Please try again.", "challenge_required"],
+    ["Something went wrong. Please try again.", "login_confirmation_missing"],
+  ] as const) {
+    await ctx.test(issue + " " + afterText.split(" ")[1], async () => {
+      const harness = browserHarness({ stayOnLogin: true, afterText, reply: { path: "/login" } });
+      await assert.rejects(signInEmersonWithCredentials(input, harness.launch), (error: unknown) =>
+        error instanceof SupplierAdapterError && error.authIssue === issue);
+      assert.equal(harness.events.filter(event => event === "activate:Sign in").length, 1);
+      assert.equal(harness.events.some(event => /shop|read-verified-session/.test(event)), false);
+    });
+  }
+});
