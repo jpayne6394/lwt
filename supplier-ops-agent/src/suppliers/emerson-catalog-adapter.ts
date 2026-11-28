@@ -589,6 +589,7 @@ async function authenticateEmersonPage(input: { username: string; password: stri
       const beforeLines = new Set(formBeforeSubmit?.split(/\r?\n/).map(line => line.trim()));
       const initialAlerts = new Set(await readEmersonFormAlerts(accountPage));
       let sawChangedForm = false;
+      let unresolvedAlert = false;
       let onLoginDocument = true;
       const signInTraffic = { supplierWrites: 0, responses: 0, httpErrors: 0, networkFailures: 0 };
       const replyChecks: Promise<void>[] = [];
@@ -612,6 +613,9 @@ async function authenticateEmersonPage(input: { username: string; password: stri
         throw new SupplierAdapterError(input.supplierId, kind, "Supplier response stopped the saved login", replyIssue);
       };
       // A single normal activation after the privacy dialog and field state have settled.
+      assertAccountUrl();
+      const finalChallenge = await challenge();
+      if (finalChallenge) throw new SupplierAdapterError(input.supplierId, finalChallenge, "Emerson account verification is required");
       await signIn.click({ timeout: 15_000, noWaitAfter: true });
       phase = "login_confirmation_missing";
       progress("account_confirmation");
@@ -631,8 +635,9 @@ async function authenticateEmersonPage(input: { username: string; password: stri
         const newAlerts = (await readEmersonFormAlerts(accountPage)).filter(alert => !initialAlerts.has(alert));
         sawChangedForm ||= newLines.length > 0;
         const notice = emersonSubmittedFormNotice([...newAlerts, ...(formBeforeSubmit === undefined ? [] : newLines)].join(" "));
-        if (notice || newAlerts.length) {
-          const reason = notice ?? "unrecognized_alert";
+        unresolvedAlert = newAlerts.length > 0;
+        if (notice) {
+          const reason = notice;
           console.info("[supplier-sign-in] Visible form feedback", reason);
           const issue = reason === "credentials_rejected" ? "credentials_rejected"
             : reason === "field_validation" ? "login_form_unavailable"
@@ -651,6 +656,10 @@ async function authenticateEmersonPage(input: { username: string; password: stri
       if (activeChallenge) throw new SupplierAdapterError(input.supplierId, activeChallenge, "Emerson account verification is required");
       await emersonInspectionDeadline(Promise.all(replyChecks), 2_000).catch(() => undefined);
       assertNoRefusal();
+      if (!accountVerified && unresolvedAlert && requiresSignIn("", accountPage.url())) {
+        console.info("[supplier-sign-in] Visible form feedback", "unrecognized_alert");
+        throw new SupplierAdapterError(input.supplierId, "login_failed", "Emerson sign-in notice needs review", "login_confirmation_missing");
+      }
       if (!accountVerified && requiresSignIn("", accountPage.url()) && signInTraffic.responses > 0 &&
         !signInTraffic.httpErrors && !signInTraffic.networkFailures) {
         // The login document can stay open after a response. Check the normal storefront in the
