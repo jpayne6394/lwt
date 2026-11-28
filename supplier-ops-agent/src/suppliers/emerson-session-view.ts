@@ -31,8 +31,8 @@ export async function observeHeldSignIn(page: Page, publish: ObserveSignIn, init
       const alerts = page.locator('[role="alert"]:visible, [aria-live="assertive"]:visible, [role="dialog"]:visible');
       const content = await alerts.allInnerTexts().catch(() => []);
       if (!permitted()) break;
-      notice = classifySignInNotice(content.join(" ").slice(0, 8192)) ?? notice;
-      observedAt = new Date().toISOString();
+      const current = classifySignInNotice(content.join(" ").slice(0, 8192));
+      if (current) { notice = current; observedAt = new Date().toISOString(); }
       publish({ notice, observedAt, expiresAt, open: true });
       const remaining = end - Date.now();
       if (remaining <= 0) break;

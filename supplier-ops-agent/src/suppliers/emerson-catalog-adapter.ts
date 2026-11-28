@@ -10,6 +10,8 @@ import type {
 import { isSupplierAuthIssue, SupplierAdapterError } from "./types.ts";
 import { cartPrepareReceipt, type SupplierCartPrepareCommand, type SupplierCartPrepareReceipt } from "./cart-preparation.ts";
 
+import { classifySignInNotice, observeHeldSignIn, type ObserveSignIn, type SessionNotice } from "./emerson-session-view.ts";
+
 export type EmersonCatalogAdapterConfig = {
   catalogUrls?: string[];
   cookieHeader?: string;
@@ -29,8 +31,6 @@ export type EmersonRenderedCatalogReader = (
   supplierId: string,
   observe?: ObserveSignIn,
 ) => Promise<{ responseUrl: string; records: Record<string, unknown>[] }>;
-
-import { classifySignInNotice, observeHeldSignIn, type ObserveSignIn, type SessionNotice } from "./emerson-session-view.ts";
 
 type EmersonLoginInput = { username: string; password: string; supplierId: string; observe?: ObserveSignIn };
 
