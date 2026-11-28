@@ -141,6 +141,13 @@ function providerHarness(options: { signedInOrigin?: string; existingCart?: bool
       return true;
     };
     const self: any = {
+      boundingBox: async () => ({width:120, height:20}),
+      screenshot: async () => {
+        assert.equal(kind, "empty");
+        assert.equal(isVisible(), true);
+        assert.ok(events.includes("remove:DY0007"));
+        return Buffer.from("fixture pixels");
+      },
       first: () => self,
       filter: (spec: { hasText?: RegExp | string }) => kind === "buttons" ? loc("package") : kind === "rows" ? loc("row") : self,
       isVisible: async () => isVisible(), isEnabled: async () => true, isEditable: async () => true,
@@ -360,7 +367,9 @@ test("one-item cart test preserves an existing cart and reports a missing remova
 
 test("the saved-login test uses the authenticated page through removal and empty readback", async () => {
   const harness = providerHarness({ signedInOrigin: "https://emersonecologics.com" });
-  const result = await testSignedInEmersonCart(harness.page as unknown as import("playwright").Page);
+  const pictures: string[] = [];
+  const result = await testSignedInEmersonCart(harness.page as unknown as import("playwright").Page, photo => pictures.push(photo.png));
+  assert.deepEqual(pictures, [Buffer.from("fixture pixels").toString("base64")]);
   assert.equal(result, "passed");
   assert.equal(harness.events[0], "guarded-account-page");
   assert.deepEqual(harness.events.filter(event => /^(add|remove):/.test(event)), ["add:DY0007", "remove:DY0007"]);

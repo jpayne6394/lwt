@@ -18,6 +18,7 @@ import { parseSupplierCartPrepareCommand, cartPrepareReceipt, safeCartPrepareRec
 import { observePublicEmersonLogin, projectPublicLoginObservation, type EmersonPublicLoginObservation } from "../suppliers/emerson-public-login-observer.ts";
 
 type CartTestStatus = import("../suppliers/emerson-cart-adapter.ts").CartTestStatus;
+type CartPhoto = import("../suppliers/emerson-cart-adapter.ts").EmptyCartPhoto;
 type TestCartOnce = (id: string, readOnly: boolean) => CartTestStatus | "running" | "busy" | "unrecorded";
 
 export type ServerContext = {
@@ -35,7 +36,7 @@ export type ServerContext = {
   supplierRunToken?: string;
   supplierReadToken?: string;
   supplierCartPrepareToken?: string;
-  testEmersonCart?: () => Promise<CartTestStatus>;
+  testEmersonCart?: (capture: (photo: CartPhoto) => void) => Promise<CartTestStatus>;
   observePublicEmersonLogin?: () => Promise<EmersonPublicLoginObservation>;
   prepareSupplierCart?: (command: SupplierCartPrepareCommand) => Promise<SupplierCartPrepareReceipt | null>;
   sourceRevision?: string;
@@ -87,6 +88,12 @@ export function startServer(context: ServerContext, options: StartServerOptions)
     preparations.set(command.commandId, pending);
     return (await pending).receipt;
   };
+  // Keep only the latest successful image; operation statuses retain their original lifetime.
+  let latestPhoto: { id: string; photo: CartPhoto; expires: number } | undefined;
+  const readPhoto = (id: string) => {
+    if (latestPhoto && Date.now() >= latestPhoto.expires) latestPhoto = undefined;
+    return latestPhoto?.id === id ? latestPhoto.photo : undefined;
+  };
   const cartTests = new Map<string, CartTestStatus | "running">();
   let cleanupPending = false;
   const testCartOnce: TestCartOnce = (id, readOnly) => {
@@ -97,8 +104,10 @@ export function startServer(context: ServerContext, options: StartServerOptions)
     if (!context.testEmersonCart) return "unavailable";
     preparing = true;
     cartTests.set(id, "running");
-    void Promise.resolve().then(() => context.testEmersonCart!()).catch(() => "cleanup_unverified" as const)
+    let photo: CartPhoto | undefined;
+    void Promise.resolve().then(() => context.testEmersonCart!(value => { photo = value; })).catch(() => "cleanup_unverified" as const)
       .then(result => {
+        if (result === "passed" && photo) latestPhoto = { id, photo, expires: Date.now() + 30 * 60_000 };
         cartTests.set(id, result);
         cleanupPending = result === "cleanup_unverified";
         preparing = false;
@@ -106,7 +115,7 @@ export function startServer(context: ServerContext, options: StartServerOptions)
     return "running";
   };
   const server = createServer((request, response) => {
-    void handleRequest(context, request, response, prepareOnce, observePublicLoginOnce, testCartOnce);
+    void handleRequest(context, request, response, prepareOnce, observePublicLoginOnce, testCartOnce, readPhoto);
   });
 
   server.listen(options.port, options.host ?? "0.0.0.0");
@@ -115,7 +124,7 @@ export function startServer(context: ServerContext, options: StartServerOptions)
 
 async function handleRequest(context: ServerContext, request: IncomingMessage, response: ServerResponse,
   prepareOnce: (command: SupplierCartPrepareCommand) => Promise<SupplierCartPrepareReceipt>,
-  observePublicLoginOnce: () => Promise<EmersonPublicLoginObservation | null>, testCartOnce: TestCartOnce): Promise<void> {
+  observePublicLoginOnce: () => Promise<EmersonPublicLoginObservation | null>, testCartOnce: TestCartOnce, readPhoto: (id: string) => CartPhoto | undefined): Promise<void> {
   const url = new URL(request.url ?? "/", "http://localhost");
   if (url.pathname === "/intelligence" || url.pathname.startsWith("/api/intelligence")) {
     const authStatus = intelligenceAuthStatus(request, context);
@@ -188,7 +197,7 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
           sendJson(response, 400, {error:"invalid_cart_test"}); return;
         }
         const status = testCartOnce(value.id, value.action === "status");
-        sendJson(response, status === "running" ? 202 : 200, {id:value.id, status});
+        sendJson(response, status === "running" ? 202 : 200, {id:value.id, status, photo: status === "passed" ? readPhoto(value.id) : undefined});
       } catch { sendJson(response, 400, {error:"invalid_cart_test"}); }
       return;
     }

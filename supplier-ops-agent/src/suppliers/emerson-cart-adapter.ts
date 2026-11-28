@@ -293,18 +293,31 @@ export type CartTestStatus = "passed" | "existing_cart" | "not_added" | "cleanup
   | "removed_cart_changed" | "auth_required" | "credentials_rejected" | "login_confirmation_missing"
   | "mfa_required" | "challenge_required" | "unavailable";
 
+export type EmptyCartPhoto = { capturedAt: string; png: string };
+export type CaptureCartPhoto = (photo: EmptyCartPhoto) => void;
+
+async function captureEmptyCartMessage(page: Page, capture: CaptureCartPhoto) {
+  // Only this small, exact supplier message may be photographed. Never capture an account or login page.
+  const message = page.getByText("Your cart is empty", { exact: true });
+  const bounds = await message.boundingBox({ timeout: 1_500 });
+  if (!bounds || bounds.width > 600 || bounds.height > 80 || bounds.width < 1 || bounds.height < 1) return;
+  const pixels = await message.screenshot({ type: "png", timeout: 2_000, scale: "css" });
+  if (pixels.length > 24_576) return;
+  capture({ capturedAt: new Date().toISOString(), png: pixels.toString("base64") });
+}
+
 /** Uses the normal product builder, then verifies and removes just the test line on View cart. */
-export async function testEmersonCart(cookie: string, launch = launchSupplierBrowser): Promise<CartTestStatus> {
+export async function testEmersonCart(cookie: string, launch = launchSupplierBrowser, capture?: CaptureCartPhoto): Promise<CartTestStatus> {
   const browser = await launch();
-  try { return await runEmersonCartTest(() => openEmersonCartBrowser(browser, cookie, true)); }
+  try { return await runEmersonCartTest(() => openEmersonCartBrowser(browser, cookie, true), capture); }
   finally { await browser.close().catch(() => undefined); }
 }
 
-export function testSignedInEmersonCart(page: Page): Promise<CartTestStatus> {
-  return runEmersonCartTest(() => openEmersonCartPage(page, true));
+export function testSignedInEmersonCart(page: Page, capture?: CaptureCartPhoto): Promise<CartTestStatus> {
+  return runEmersonCartTest(() => openEmersonCartPage(page, true), capture);
 }
 
-async function runEmersonCartTest(openPage: () => Promise<Page>): Promise<CartTestStatus> {
+async function runEmersonCartTest(openPage: () => Promise<Page>, capture?: CaptureCartPhoto): Promise<CartTestStatus> {
   let attemptedAdd = false;
   let stage = "account";
   try {
@@ -347,6 +360,7 @@ async function runEmersonCartTest(openPage: () => Promise<Page>): Promise<CartTe
       return remaining.length && remaining.every(item => item.supplierSku !== testItem.supplierSku) ? "removed_cart_changed" : "cleanup_unverified";
     }
     await verifyEmptyEmersonCart(page);
+    if (capture) await captureEmptyCartMessage(page, capture).catch(() => undefined);
     return "passed";
   } catch (error) {
     console.info("[supplier-cart-test] Stopped at", stage);

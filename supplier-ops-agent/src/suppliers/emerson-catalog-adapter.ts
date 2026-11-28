@@ -99,13 +99,13 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     }
   }
 
-  async testCart(): Promise<import("./emerson-cart-adapter.ts").CartTestStatus> {
+  async testCart(capture?: import("./emerson-cart-adapter.ts").CaptureCartPhoto): Promise<import("./emerson-cart-adapter.ts").CartTestStatus> {
     if (!this.#cookieHeader && !this.#canAuthenticate()) return "auth_required";
     const { testEmersonCart, testSignedInEmersonCart } = await import("./emerson-cart-adapter.ts");
     try {
       if (this.#cookieHeader) {
         try {
-          return await testEmersonCart(this.#cookieHeader, this.#launchCartBrowser);
+          return await testEmersonCart(this.#cookieHeader, this.#launchCartBrowser, capture);
         } catch (error) {
           // Only a signed-out storefront observed before Add permits a fresh sign-in.
           if (!(error instanceof EmersonSessionExpiredError)) throw error;
@@ -119,7 +119,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
         this.#launchCartBrowser, async (header, page) => {
           this.#cookieHeader = header;
           this.#renewalFailure = undefined;
-          return testSignedInEmersonCart(page);
+          return testSignedInEmersonCart(page, capture);
         });
     } catch (error) {
       if (error instanceof SupplierAdapterError && (!this.#renewalFailure || this.#renewalFailure.retryAt <= this.#now())) this.#rememberRenewalFailure(error);
