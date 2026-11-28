@@ -1,4 +1,5 @@
 import type { Browser, Locator, Page } from "playwright";
+import { observeHeldSignIn, type ObserveSignIn } from "./emerson-session-view.ts";
 import { launchEmersonBrowserRuntime as launchSupplierBrowser } from "./browser-launcher.ts";
 import { cartPrepareReceipt, type SupplierCartPrepareCommand, type SupplierCartPrepareReceipt, type SupplierCartPrepareReason } from "./cart-preparation.ts";
 import { activeEmersonChallenge, createEmersonAccountVerifier, EmersonSessionExpiredError, emersonSessionCookies } from "./emerson-catalog-adapter.ts";
@@ -242,10 +243,18 @@ export async function readEmersonCartItems(page: Page): Promise<CartItem[]> {
   return items;
 }
 
-async function openEmersonCartBrowser(browser: Browser, cookie: string, cartOnly = false): Promise<Page> {
+async function openEmersonCartBrowser(browser: Browser, cookie: string, cartOnly = false, observe?: ObserveSignIn): Promise<Page> {
   const context = await browser.newContext({ serviceWorkers: "block" });
   await context.addCookies(emersonSessionCookies(cookie));
-  return openEmersonCartPage(await context.newPage(), cartOnly, context, ORIGIN);
+  const page = await context.newPage();
+  return openEmersonCartPage(page, cartOnly, context, ORIGIN).catch(error => holdAccountCheck(page, error, observe));
+}
+
+async function holdAccountCheck(page: Page, error: unknown, observe?: ObserveSignIn): Promise<never> {
+  if (observe && error instanceof CartStop && (error.reason === "two_factor_required" || error.reason === "verification_required")) {
+    await observeHeldSignIn(page, observe, error.reason === "two_factor_required" ? "code_requested" : "verification_unspecified").catch(() => undefined);
+  }
+  throw error;
 }
 
 async function openEmersonCartPage(page: Page, cartOnly: boolean, context = page.context(), origin = new URL(page.url()).origin) {
@@ -307,14 +316,14 @@ async function captureEmptyCartMessage(page: Page, capture: CaptureCartPhoto) {
 }
 
 /** Uses the normal product builder, then verifies and removes just the test line on View cart. */
-export async function testEmersonCart(cookie: string, launch = launchSupplierBrowser, capture?: CaptureCartPhoto): Promise<CartTestStatus> {
+export async function testEmersonCart(cookie: string, launch = launchSupplierBrowser, capture?: CaptureCartPhoto, observe?: ObserveSignIn): Promise<CartTestStatus> {
   const browser = await launch();
-  try { return await runEmersonCartTest(() => openEmersonCartBrowser(browser, cookie, true), capture); }
+  try { return await runEmersonCartTest(() => openEmersonCartBrowser(browser, cookie, true, observe), capture); }
   finally { await browser.close().catch(() => undefined); }
 }
 
-export function testSignedInEmersonCart(page: Page, capture?: CaptureCartPhoto): Promise<CartTestStatus> {
-  return runEmersonCartTest(() => openEmersonCartPage(page, true), capture);
+export function testSignedInEmersonCart(page: Page, capture?: CaptureCartPhoto, observe?: ObserveSignIn): Promise<CartTestStatus> {
+  return runEmersonCartTest(() => openEmersonCartPage(page, true).catch(error => holdAccountCheck(page, error, observe)), capture);
 }
 
 async function runEmersonCartTest(openPage: () => Promise<Page>, capture?: CaptureCartPhoto): Promise<CartTestStatus> {

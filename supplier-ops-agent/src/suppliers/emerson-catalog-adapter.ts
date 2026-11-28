@@ -108,7 +108,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     try {
       if (this.#cookieHeader) {
         try {
-          return await testEmersonCart(this.#cookieHeader, this.#launchCartBrowser, capture);
+          return await testEmersonCart(this.#cookieHeader, this.#launchCartBrowser, capture, observe);
         } catch (error) {
           // Only a signed-out storefront observed before Add permits a fresh sign-in.
           if (!(error instanceof EmersonSessionExpiredError)) throw error;
@@ -122,7 +122,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
         this.#launchCartBrowser, async (header, page) => {
           this.#cookieHeader = header;
           this.#renewalFailure = undefined;
-          return testSignedInEmersonCart(page, capture);
+          return testSignedInEmersonCart(page, capture, observe);
         });
     } catch (error) {
       if (error instanceof SupplierAdapterError && (!this.#renewalFailure || this.#renewalFailure.retryAt <= this.#now())) this.#rememberRenewalFailure(error);
