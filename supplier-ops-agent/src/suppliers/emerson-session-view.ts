@@ -4,6 +4,8 @@ export type SessionNotice = "code_requested" | "too_many_attempts" | "access_den
   | "human_check" | "account_locked" | "verification_unspecified";
 export type SignInObservation = { notice: SessionNotice; observedAt: string; expiresAt: string; open: boolean };
 export type ObserveSignIn = (event: SignInObservation) => void;
+export type SavedEmersonSessionStatus = "account_verified" | "saved_session_missing" | "saved_session_expired"
+  | "saved_session_unconfirmed" | "challenge_required" | "mfa_required" | "unavailable";
 
 export function classifySignInNotice(text: string): SessionNotice | undefined {
   if (/too many (?:failed )?(?:requests|attempts|login|sign.in)|rate limit(?:ed| exceeded)/i.test(text)) return "too_many_attempts";

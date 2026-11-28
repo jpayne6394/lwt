@@ -160,6 +160,23 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     }
   }
 
+  async inspectSavedSession(observe?: ObserveSignIn): Promise<import("./emerson-session-view.ts").SavedEmersonSessionStatus> {
+    const session = this.#cookieHeader;
+    if (!session) return "saved_session_missing";
+    try {
+      // Use the inventory account check directly. Inspecting a stored session
+      // must never enter the password-renewal or cart-preparation paths.
+      await this.#renderCatalog(this.#catalogUrls[0], session, this.supplier.id, observe);
+      return "account_verified";
+    } catch (error) {
+      if (error instanceof EmersonSessionExpiredError) return "saved_session_expired";
+      if (!(error instanceof SupplierAdapterError)) return "unavailable";
+      if (error.kind === "two_factor_required") return "mfa_required";
+      if (error.kind === "verification_required") return "challenge_required";
+      return error.authIssue === "existing_session_unverified" ? "saved_session_unconfirmed" : "unavailable";
+    }
+  }
+
   async verifyAuthentication(observe?: ObserveSignIn): Promise<SupplierConnectionCheck> {
     const progress = emersonAuthProgress("authentication");
     progress("start");
@@ -1026,8 +1043,14 @@ export async function readRenderedEmersonCatalog(
     page = catalogPage;
     phase = "supplier_page_unavailable";
     progress("page_navigation");
-    await catalogPage.goto(catalogUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
+    const document = await catalogPage.goto(catalogUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
     assertSafeEmersonUrl(catalogPage.url(), supplierId);
+    if (document && [403, 429].includes(document.status())) {
+      throw new SupplierAdapterError(supplierId, "verification_required", "Emerson declined the account check", "challenge_required");
+    }
+    if (document && !document.ok() && document.status() !== 401) {
+      throw new SupplierAdapterError(supplierId, "login_failed", "Emerson account page unavailable", "supplier_page_unavailable");
+    }
     phase = "existing_session_unverified";
     progress("account_observation");
 

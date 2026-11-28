@@ -138,12 +138,7 @@ export async function createRuntime() {
     },
     inspectEmersonAccount: async observe => {
       const adapter = adapters.find(candidate => candidate.supplier.id === "emerson-ecologics");
-      if (!adapter?.verifyAuthentication) return "unavailable";
-      const check = await adapter.verifyAuthentication(observe);
-      if (check.status === "connected") return "account_verified";
-      if (check.status === "two_factor_required") return "mfa_required";
-      if (check.status === "verification_required") return "challenge_required";
-      return check.authIssue === "credentials_rejected" ? "credentials_rejected" : "auth_required";
+      return adapter?.inspectSavedSession ? adapter.inspectSavedSession(observe) : "unavailable";
     },
     sourceRevision: config.sourceRevision,
     checkSupplierAuthentication,

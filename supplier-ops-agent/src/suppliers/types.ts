@@ -42,6 +42,7 @@ export type SupplierAdapter = {
   verifyLogin?(): Promise<SupplierConnectionCheck>;
   /** Proves an account-only marker, not merely a readable public catalog. */
   verifyAuthentication?(observe?: import("./emerson-session-view.ts").ObserveSignIn): Promise<SupplierConnectionCheck>;
+  inspectSavedSession?(observe?: import("./emerson-session-view.ts").ObserveSignIn): Promise<import("./emerson-session-view.ts").SavedEmersonSessionStatus>;
   testCart?(capture?: import("./emerson-cart-adapter.ts").CaptureCartPhoto, observe?: import("./emerson-session-view.ts").ObserveSignIn): Promise<import("./emerson-cart-adapter.ts").CartTestStatus>;
   /** Prepares an exact supplier cart and shipping only. Never orders or pays. */
   prepareCart?(command: SupplierCartPrepareCommand): Promise<SupplierCartPrepareReceipt>;

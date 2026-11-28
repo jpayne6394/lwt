@@ -48,6 +48,30 @@ test("expired Emerson cookie renews once with saved credentials and reuses the r
   assert.deepEqual(cookies, ["session=expired", "session=renewed", "session=renewed"]);
 });
 
+test("saved-session inspection never submits a password or changes a cart, including when Emerson shows sign-in", async () => {
+  for (const expected of ["account_verified", "saved_session_expired", "saved_session_missing", "challenge_required", "mfa_required", "saved_session_unconfirmed", "unavailable"] as const) {
+    let reads = 0;
+    const adapter = new EmersonCatalogSupplierAdapter(emerson, {
+      cookieHeader: expected === "saved_session_missing" ? undefined : "session=fixture",
+      username: "fixture", password: "fixture",
+      authenticateSessionImpl: async () => assert.fail("inspection submitted credentials"),
+      prepareCartImpl: async () => assert.fail("inspection attempted a cart"),
+      renderCatalogImpl: async (url, cookie) => {
+        reads++;
+        assert.equal(cookie, "session=fixture");
+        if (expected === "saved_session_expired") throw new EmersonSessionExpiredError(emerson.id);
+        if (expected === "challenge_required" || expected === "mfa_required") throw new SupplierAdapterError(
+          emerson.id, expected === "challenge_required" ? "verification_required" : "two_factor_required", "fixture");
+        if (expected === "saved_session_unconfirmed") throw new SupplierAdapterError(emerson.id, "parse_failed", "fixture", "existing_session_unverified");
+        if (expected === "unavailable") throw Error("offline");
+        return { responseUrl: url, records: [] };
+      },
+    });
+    assert.equal(await adapter.inspectSavedSession(), expected);
+    assert.equal(reads, expected === "saved_session_missing" ? 0 : 1);
+  }
+});
+
 test("missing Emerson cookie uses the saved account once, without starting a catalog sync", async () => {
   let logins = 0;
   const adapter = new EmersonCatalogSupplierAdapter(emerson, { username: "private-account", password: "private-password",

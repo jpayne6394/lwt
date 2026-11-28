@@ -23,7 +23,7 @@ type CartTestStatus = import("../suppliers/emerson-cart-adapter.ts").CartTestSta
 type ObserveSignIn = import("../suppliers/emerson-session-view.ts").ObserveSignIn;
 type SignInObservation = import("../suppliers/emerson-session-view.ts").SignInObservation;
 type CartAction = "start" | "status" | "inspect" | "inspect_status";
-type InspectionResult = "account_verified" | "auth_required" | "challenge_required" | "mfa_required" | "credentials_rejected" | "unavailable";
+type InspectionResult = import("../suppliers/emerson-session-view.ts").SavedEmersonSessionStatus | "auth_required" | "credentials_rejected";
 type CartPhoto = import("../suppliers/emerson-cart-adapter.ts").EmptyCartPhoto;
 type TestCartOnce = (id: string, action: CartAction) => CartTestStatus | InspectionResult | "running" | "busy" | "unrecorded";
 
