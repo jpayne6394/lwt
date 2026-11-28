@@ -9,7 +9,7 @@ const input = { username: "private-account", password: "private-password", suppl
 
 function browserHarness(options: { beforeText?: string; afterText?: string; redirect?: string;
   challengeFrame?: boolean; checkbox?: boolean; failure?: Error; accountMarker?: boolean;
-  contextFailure?: Error; navigationFailure?: Error; emptyCookies?: boolean; closeFailure?: Error;
+  contextFailure?: Error; navigationFailure?: Error; loginHttpStatus?: number; emptyCookies?: boolean; closeFailure?: Error;
   currentProfile?: boolean; accountLink?: boolean; signOutLink?: boolean; signedIn?: boolean; stayOnLogin?: boolean;
   semanticLabels?: boolean; legacyFields?: boolean; emailMissing?: boolean; passwordMissing?: boolean; signInMissing?: boolean; profileText?: string;
   failureAt?: "fill_email" | "fill_password" | "press_sign_in"; emailEnabled?: boolean; emailEditable?: boolean;
@@ -125,6 +125,7 @@ function browserHarness(options: { beforeText?: string; afterText?: string; redi
       if (target === "https://emersonecologics.com/login" && settings) assert.deepEqual(settings, {waitUntil:"domcontentloaded", timeout:60_000});
       events.push(`goto:${target}`); url = options.redirect ?? target;
       if (options.navigationFailure) throw options.navigationFailure;
+      if (options.loginHttpStatus) return { status: () => options.loginHttpStatus, ok: () => options.loginHttpStatus! < 400 };
     },
     url: () => url,
     locator,
@@ -727,4 +728,11 @@ test("a real challenge takes precedence over the public Sign in expiry evidence"
   const harness = publicCatalogHarness({ visibleSignIn: true, pageText: "Enter verification code" });
   await assert.rejects(readRenderedEmersonCatalog("https://www.emersonecologics.com/shop", "private-session", input.supplierId, harness.launch),
     (error: unknown) => error instanceof SupplierAdapterError && error.kind === "two_factor_required" && !(error instanceof EmersonSessionExpiredError));
+});
+
+test("a declined login document cannot receive saved credentials", async () => {
+  const harness = browserHarness({ loginHttpStatus: 403 });
+  await assert.rejects(signInEmersonWithCredentials(input, harness.launch),
+    (error: unknown) => error instanceof SupplierAdapterError && error.authIssue === "challenge_required");
+  assert.deepEqual(harness.events, ["goto:https://emersonecologics.com/login", "browser-closed"]);
 });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Browser, Page } from "playwright";
-import { assertEmersonCartNavigation, emersonCartRequestAllowed, emersonCartItemsMatch, emersonShippingTextMatches, readEmersonCartItems, prepareEmersonCart, testEmersonCart } from "../src/suppliers/emerson-cart-adapter.ts";
+import { assertEmersonCartNavigation, emersonCartRequestAllowed, emersonCartItemsMatch, emersonShippingTextMatches, readEmersonCartItems, prepareEmersonCart, testEmersonCart, testSignedInEmersonCart } from "../src/suppliers/emerson-cart-adapter.ts";
 import { EmersonCatalogSupplierAdapter, EmersonSessionExpiredError } from "../src/suppliers/emerson-catalog-adapter.ts";
 import { cartPrepareReceipt, type SupplierCartPrepareCommand } from "../src/suppliers/cart-preparation.ts";
 import { SupplierAdapterError } from "../src/suppliers/types.ts";
@@ -229,6 +229,7 @@ function providerHarness(options: { existingCart?: boolean; noEmptyProof?: boole
     return self;
   };
   const page = {
+    context: () => ({ route: async () => { events.push("guarded-account-page"); } }),
     setDefaultTimeout: () => undefined,
     goto: async (next: string) => {
       url = next; popover = false;
@@ -272,7 +273,7 @@ function providerHarness(options: { existingCart?: boolean; noEmptyProof?: boole
     return { addCookies: async () => undefined, route: async () => undefined, newPage: async () => page };
   },
     close: async () => { events.push("closed"); } } as unknown as Browser;
-  return { events, launch: async () => browser };
+  return { events, page, launch: async () => browser };
 }
 
 test("provider unit path proves exact variant/quantity and saved customer shipping after full reloads", async () => {
@@ -354,4 +355,14 @@ test("one-item cart test preserves an existing cart and reports a missing remova
   const uncertain = providerHarness({ missingRemove:true });
   assert.equal(await testEmersonCart("session=test", uncertain.launch), "cleanup_unverified");
   assert.deepEqual(uncertain.events.filter(event => /^(add|remove):/.test(event)), ["add:DY0007"]);
+});
+
+test("the saved-login test uses the authenticated page through removal and empty readback", async () => {
+  const harness = providerHarness();
+  const result = await testSignedInEmersonCart(harness.page as unknown as import("playwright").Page);
+  assert.equal(result, "passed");
+  assert.equal(harness.events[0], "guarded-account-page");
+  assert.deepEqual(harness.events.filter(event => /^(add|remove):/.test(event)), ["add:DY0007", "remove:DY0007"]);
+  assert.equal(harness.events.at(-1), "navigate:/shop");
+  assert.equal(harness.events.some(event => event.includes("shipping") || event === "closed"), false);
 });
