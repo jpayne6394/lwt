@@ -367,3 +367,51 @@ test("the saved-login test uses the authenticated page through removal and empty
   assert.equal(harness.events.at(-1), "navigate:/shop");
   assert.equal(harness.events.some(event => event.includes("shipping") || event === "closed"), false);
 });
+
+test("the cart test uses the inventory session first even when a password is configured", async () => {
+  const harness = providerHarness();
+  let launches = 0;
+  const adapter = new EmersonCatalogSupplierAdapter(supplier, {
+    cookieHeader: "session=inventory", username: "fixture", password: "fixture",
+    launchCartBrowserImpl: async () => { launches++; return harness.launch(); },
+  });
+  assert.equal(await adapter.testCart(), "passed");
+  assert.equal(launches, 1);
+  assert.deepEqual(harness.events.filter(event => /^(add|remove):/.test(event)), ["add:DY0007", "remove:DY0007"]);
+});
+
+test("existing items, verification and uncertain cleanup never trigger a second cart browser", async () => {
+  const cases = [
+    { options: { existingCart: true }, status: "existing_cart" },
+    { options: { expired: true, challenge: "Enter verification code" }, status: "mfa_required" },
+    { options: { missingRemove: true }, status: "cleanup_unverified" },
+  ];
+  for (const { options, status } of cases) {
+    const harness = providerHarness(options);
+    let launches = 0;
+    const adapter = new EmersonCatalogSupplierAdapter(supplier, {
+      cookieHeader: "session=inventory", username: "fixture", password: "fixture",
+      launchCartBrowserImpl: async () => { launches++; return harness.launch(); },
+    });
+    assert.equal(await adapter.testCart(), status);
+    assert.equal(launches, 1);
+  }
+});
+
+test("only a positively expired inventory session can open the saved-login browser", async () => {
+  for (const hasLogin of [true, false]) {
+    const harness = providerHarness({ expired: true });
+    let launches = 0;
+    const adapter = new EmersonCatalogSupplierAdapter(supplier, {
+      cookieHeader: "session=expired", ...(hasLogin ? { username: "fixture", password: "fixture" } : {}),
+      launchCartBrowserImpl: async () => {
+        if (++launches === 1) return harness.launch();
+        assert.equal(harness.events.at(-1), "closed");
+        throw new Error("Fixture login browser unavailable");
+      },
+    });
+    assert.equal(await adapter.testCart(), hasLogin ? "unavailable" : "auth_required");
+    assert.equal(launches, hasLogin ? 2 : 1);
+    assert.ok(!harness.events.includes("add:DY0007"));
+  }
+});

@@ -19,6 +19,7 @@ export type EmersonCatalogAdapterConfig = {
   renderCatalogImpl?: EmersonRenderedCatalogReader;
   authenticateSessionImpl?: EmersonCredentialAuthenticator;
   nowImpl?: () => number;
+  launchCartBrowserImpl?: typeof launchSupplierBrowser;
   prepareCartImpl?: (command: SupplierCartPrepareCommand, cookie: string) => Promise<SupplierCartPrepareReceipt>;
 };
 
@@ -55,6 +56,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   readonly #password?: string;
   readonly #authenticateSession: EmersonCredentialAuthenticator;
   readonly #now: () => number;
+  readonly #launchCartBrowser: typeof launchSupplierBrowser;
   #refreshPending?: Promise<void>;
   #renewalFailure?: { kind: SupplierAdapterError["kind"]; authIssue: SupplierAuthIssue; retryAt: number };
   readonly #fetch: typeof fetch;
@@ -69,6 +71,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     this.#password = config.password?.trim() ? config.password : undefined;
     this.#authenticateSession = config.authenticateSessionImpl ?? signInEmersonWithCredentials;
     this.#now = config.nowImpl ?? Date.now;
+    this.#launchCartBrowser = config.launchCartBrowserImpl ?? launchSupplierBrowser;
     this.#fetch = config.fetchImpl ?? fetch;
     this.#renderCatalog = config.renderCatalogImpl ?? readRenderedEmersonCatalog;
     this.#prepareCart = config.prepareCartImpl ?? (async (command, cookie) => {
@@ -100,13 +103,20 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     if (!this.#cookieHeader && !this.#canAuthenticate()) return "auth_required";
     const { testEmersonCart, testSignedInEmersonCart } = await import("./emerson-cart-adapter.ts");
     try {
-      if (!this.#canAuthenticate()) return await this.#withSessionRenewal(cookie => testEmersonCart(cookie));
+      if (this.#cookieHeader) {
+        try {
+          return await testEmersonCart(this.#cookieHeader, this.#launchCartBrowser);
+        } catch (error) {
+          // Only a signed-out storefront observed before Add permits a fresh sign-in.
+          if (!(error instanceof EmersonSessionExpiredError)) throw error;
+          if (!this.#canAuthenticate()) return "auth_required";
+        }
+      }
       if (this.#renewalFailure && this.#renewalFailure.retryAt > this.#now()) {
         throw new SupplierAdapterError(this.supplier.id, this.#renewalFailure.kind, "Saved login is paused", this.#renewalFailure.authIssue);
       }
-      // The explicit saved-login test uses a fresh login once, then the very same account page and session.
       return await withEmersonLogin({ username: this.#username!, password: this.#password!, supplierId: this.supplier.id },
-        launchSupplierBrowser, async (header, page) => {
+        this.#launchCartBrowser, async (header, page) => {
           this.#cookieHeader = header;
           this.#renewalFailure = undefined;
           return testSignedInEmersonCart(page);

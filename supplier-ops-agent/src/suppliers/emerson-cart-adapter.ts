@@ -263,7 +263,9 @@ async function openEmersonCartPage(page: Page, cartOnly: boolean, context = page
   page.setDefaultTimeout(5_000);
   const shop = new URL("/shop", origin).href;
   assertEmersonCartNavigation(shop);
-  await page.goto(shop, { waitUntil: "domcontentloaded", timeout: 20_000 });
+  const response = await page.goto(shop, { waitUntil: "commit", timeout: 45_000 });
+  if (response && [401, 403, 429].includes(response.status())) throw new CartStop("verification_required");
+  if (response && !response.ok()) throw new Error("Emerson storefront unavailable");
   assertEmersonCartNavigation(page.url());
   await Promise.any([
     page.locator('[aria-label="Account Dropdown"]').first().waitFor({ state: "visible", timeout: 20_000 }),
