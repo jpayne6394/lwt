@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { validEmersonCartTestTicket } from "./emerson-cart-ticket.ts";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { URL } from "node:url";
 
@@ -201,7 +202,9 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
       || token === context.supplierReadToken || token === context.supplierRunToken) {
       sendJson(response, 503, { error: "supplier_cart_prepare_setup_required" }); return;
     }
-    if (!request.headers.authorization?.startsWith("Bearer ") || !safeSecretMatch(request.headers.authorization.slice(7), token)) {
+    const authorization = request.headers.authorization ?? "";
+    const delegatedCartTest = cartTest && /^SynapseCart [1-9]\d{12}\.[A-Za-z0-9_-]{43}$/.test(authorization);
+    if (!delegatedCartTest && !safeSecretMatch(authorization, "Bearer " + token)) {
       sendJson(response, 401, { error: "supplier_cart_prepare_unauthorized" }); return;
     }
     if (!/^application\/json(?:;.*)?$/i.test(String(request.headers["content-type"] ?? "").trim())) {
@@ -214,6 +217,9 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
           || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(value.id)
           || (value.action !== "start" && value.action !== "status" && value.action !== "inspect" && value.action !== "inspect_status")) {
           sendJson(response, 400, {error:"invalid_cart_test"}); return;
+        }
+        if (delegatedCartTest && !validEmersonCartTestTicket(token, authorization, value.id, value.action)) {
+          sendJson(response, 401, {error:"supplier_cart_prepare_unauthorized"}); return;
         }
         const status = testCartOnce(value.id, value.action);
         const key = value.action === "inspect" || value.action === "inspect_status" ? "inspect:" + value.id : value.id;
