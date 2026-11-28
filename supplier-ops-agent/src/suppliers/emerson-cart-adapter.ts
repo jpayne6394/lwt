@@ -132,7 +132,7 @@ async function matchingShippingRadio(page: Page, shipping: SupplierCartPrepareCo
 }
 
 async function applyEmersonShipping(page: Page, shipping: SupplierCartPrepareCommand["shipping"], beforeMutation: () => void): Promise<{ label: string; value: string }> {
-  await navigate(page, `${ORIGIN}/checkout/shipping`);
+  await navigate(page, new URL("/checkout/shipping", page.url()).href);
   const billingSame = page.getByRole("checkbox", { name: "Shipping & billing address are the same", exact: true });
   await billingSame.waitFor({ state: "visible", timeout: 20_000 });
   await assertBuildPage(page);
@@ -387,33 +387,39 @@ async function runEmersonCartTest(openPage: () => Promise<Page>, capture?: Captu
 /** One browser lease. Positive session expiry is thrown only before any supplier mutation and after close. */
 export async function prepareEmersonCart(command: SupplierCartPrepareCommand, cookie: string, options: {
   launchBrowser?: () => Promise<Browser>;
+  verifiedPage?: Page;
 } = {}): Promise<SupplierCartPrepareReceipt> {
   if (command.supplierKey !== SUPPLIER) return cartPrepareReceipt(command, "blocked", "unsupported_supplier");
   if (command.shipping.country !== "US" || command.shipping.company.trim()) return cartPrepareReceipt(command, "blocked", "shipping_unavailable");
-  let browser: Browser;
-  try { browser = await (options.launchBrowser ?? launchSupplierBrowser)(); }
-  catch { return cartPrepareReceipt(command, "blocked", "worker_unavailable"); }
+  let browser: Browser | undefined;
   let mutated = false;
   try {
-    const page = await openEmersonCartBrowser(browser, cookie);
+    let page: Page;
+    if (options.verifiedPage) {
+      page = await openEmersonCartPage(options.verifiedPage, false);
+    } else {
+      try { browser = await (options.launchBrowser ?? launchSupplierBrowser)(); }
+      catch { return cartPrepareReceipt(command, "blocked", "worker_unavailable"); }
+      page = await openEmersonCartBrowser(browser, cookie);
+    }
     await verifyEmptyEmersonCart(page);
     const added: CartItem[] = [];
     for (const item of command.items) {
       await addExactEmersonItem(page, item, added.reduce((sum, row) => sum + row.quantity, item.quantity), () => { mutated = true; });
       added.push({ supplierSku: item.supplierSku, quantity: item.quantity });
-      await navigate(page, `${ORIGIN}/checkout`);
+      await navigate(page, new URL("/checkout", page.url()).href);
       await page.getByRole("spinbutton", { name: "Item quantity widget", exact: true }).first()
         .waitFor({ state: "visible", timeout: 20_000 }).catch(() => undefined);
       if (!emersonCartItemsMatch(await readEmersonCartItems(page), added)) throw new CartStop("cart_not_verified");
     }
     const state = await applyEmersonShipping(page, command.shipping, () => { mutated = true; });
     // Full document reloads prove provider-side persistence, not optimistic local form state.
-    await navigate(page, `${ORIGIN}/checkout`);
+    await navigate(page, new URL("/checkout", page.url()).href);
     await page.getByRole("spinbutton", { name: "Item quantity widget", exact: true }).first()
       .waitFor({ state: "visible", timeout: 20_000 });
     const finalItems = await readEmersonCartItems(page);
     if (!emersonCartItemsMatch(finalItems, command.items)) throw new CartStop("cart_not_verified");
-    await navigate(page, `${ORIGIN}/checkout/shipping`);
+    await navigate(page, new URL("/checkout/shipping", page.url()).href);
     const billingSame = page.getByRole("checkbox", { name: "Shipping & billing address are the same", exact: true });
     await billingSame.waitFor({ state: "visible", timeout: 20_000 });
     if (await billingSame.isChecked()) throw new CartStop("shipping_mismatch");
@@ -430,5 +436,5 @@ export async function prepareEmersonCart(command: SupplierCartPrepareCommand, co
       ? "two_factor_required" : error instanceof SupplierAdapterError && error.kind === "verification_required" ? "verification_required" : "cart_not_verified";
     if (mutated) return cartPrepareReceipt(command, "unknown", error instanceof CartStop || error instanceof SupplierAdapterError ? reason : "outcome_unknown");
     return cartPrepareReceipt(command, "blocked", reason);
-  } finally { await browser.close().catch(() => undefined); }
+  } finally { await browser?.close().catch(() => undefined); }
 }

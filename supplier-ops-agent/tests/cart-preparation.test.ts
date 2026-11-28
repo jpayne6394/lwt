@@ -48,6 +48,29 @@ test("only distinct build token can prepare, never catalog READ/RUN/dashboard au
     assert.equal((await invoke(base, command, read)).status, 503);
   });
 });
+test("staging keeps the supplier untouched until OpenClaw redeems the grant once for the exact command", async () => {
+  let calls = 0;
+  await withServer({prepareSupplierCart: async c => { calls++; assert.deepEqual(c, command); return cartPrepareReceipt(c, "blocked", "verification_required"); }}, async base => {
+    const post = (path: string, auth: string, body: unknown) => fetch(base + "/api/suppliers/" + path, {
+      method: "POST", headers: { authorization: auth, "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    assert.equal((await post("cart-stage", "Bearer " + read, command)).status, 401);
+    const staged = await post("cart-stage", "Bearer " + token, command);
+    assert.equal(staged.status, 201);
+    const ticket = await staged.json();
+    assert.deepEqual(Object.keys(ticket).sort(), ["grant", "id"]);
+    assert.equal(ticket.id, command.commandId);
+    const claim = (id: string) => post("cart-prepare-staged", "SynapsePrepare " + ticket.grant, {id});
+    assert.equal((await claim(command.draftId)).status, 401);
+    assert.equal(calls, 0);
+    const result = await claim(command.commandId);
+    assert.equal(result.status, 200);
+    assert.equal((await result.json()).reason, "verification_required");
+    assert.equal((await claim(command.commandId)).status, 401);
+    assert.equal(calls, 1);
+  });
+});
+
 test("duplicate build requests replay one result, changed content never executes", async () => {
   let calls = 0;
   await withServer({ prepareSupplierCart: async c => { calls++; return cartPrepareReceipt(c, "unknown", "outcome_unknown"); } }, async base => {

@@ -22,7 +22,7 @@ export type EmersonCatalogAdapterConfig = {
   authenticateSessionImpl?: EmersonCredentialAuthenticator;
   nowImpl?: () => number;
   launchCartBrowserImpl?: typeof launchSupplierBrowser;
-  prepareCartImpl?: (command: SupplierCartPrepareCommand, cookie: string) => Promise<SupplierCartPrepareReceipt>;
+  prepareCartImpl?: (command: SupplierCartPrepareCommand, cookie: string, page?: import("playwright").Page) => Promise<SupplierCartPrepareReceipt>;
 };
 
 export type EmersonRenderedCatalogReader = (
@@ -34,7 +34,8 @@ export type EmersonRenderedCatalogReader = (
 
 type EmersonLoginInput = { username: string; password: string; supplierId: string; observe?: ObserveSignIn };
 
-export type EmersonCredentialAuthenticator = (input: EmersonLoginInput) => Promise<string>;
+type UseVerifiedEmersonPage = (cookie: string, page: import("playwright").Page) => Promise<void>;
+export type EmersonCredentialAuthenticator = (input: EmersonLoginInput, usePage?: UseVerifiedEmersonPage) => Promise<string>;
 
 /** An expired login is retryable; an actual verification challenge is not. */
 export class EmersonSessionExpiredError extends SupplierAdapterError {
@@ -64,7 +65,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   #renewalFailure?: { kind: SupplierAdapterError["kind"]; authIssue: SupplierAuthIssue; retryAt: number };
   readonly #fetch: typeof fetch;
   readonly #renderCatalog: EmersonRenderedCatalogReader;
-  readonly #prepareCart: (command: SupplierCartPrepareCommand, cookie: string) => Promise<SupplierCartPrepareReceipt>;
+  readonly #prepareCart: NonNullable<EmersonCatalogAdapterConfig["prepareCartImpl"]>;
 
   constructor(supplier: SupplierConfig, config: EmersonCatalogAdapterConfig = {}) {
     this.supplier = supplier;
@@ -72,14 +73,18 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     this.#cookieHeader = cleanString(config.cookieHeader) || undefined;
     this.#username = cleanString(config.username) || undefined;
     this.#password = config.password?.trim() ? config.password : undefined;
-    this.#authenticateSession = config.authenticateSessionImpl ?? signInEmersonWithCredentials;
+    this.#authenticateSession = config.authenticateSessionImpl ?? ((input, usePage) =>
+      withEmersonLogin(input, this.#launchCartBrowser, async (header, page) => {
+        await usePage?.(header, page);
+        return header;
+      }));
     this.#now = config.nowImpl ?? Date.now;
     this.#launchCartBrowser = config.launchCartBrowserImpl ?? launchSupplierBrowser;
     this.#fetch = config.fetchImpl ?? fetch;
     this.#renderCatalog = config.renderCatalogImpl ?? ((url, cookie, supplier, observe) => readRenderedEmersonCatalog(url, cookie, supplier, launchSupplierBrowser, observe));
-    this.#prepareCart = config.prepareCartImpl ?? (async (command, cookie) => {
+    this.#prepareCart = config.prepareCartImpl ?? (async (command, cookie, verifiedPage) => {
       const { prepareEmersonCart } = await import("./emerson-cart-adapter.ts");
-      return prepareEmersonCart(command, cookie);
+      return prepareEmersonCart(command, cookie, { verifiedPage, launchBrowser: this.#launchCartBrowser });
     });
   }
 
@@ -89,7 +94,8 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     try {
       // The cart reader must close its browser before throwing positive pre-mutation session expiry.
       // Then the existing once-only renewal can launch separately without nesting browser leases.
-      return await this.#withSessionRenewal((cookie) => this.#prepareCart(command, cookie));
+      const prepare = (cookie: string, page?: import("playwright").Page) => this.#prepareCart(command, cookie, page);
+      return await this.#withSessionRenewal(prepare, undefined, prepare);
     } catch (error) {
       if (error instanceof SupplierAdapterError) {
         if (error.kind === "two_factor_required") return cartPrepareReceipt(command, "blocked", "two_factor_required");
@@ -301,30 +307,35 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
 
   #canAuthenticate(): boolean { return Boolean(this.#username && this.#password); }
 
-  async #withSessionRenewal<T>(read: (cookie: string) => Promise<T>, observe?: ObserveSignIn): Promise<T> {
-    const hadSession = Boolean(this.#cookieHeader);
-    if (!hadSession) await this.#refreshSession(observe);
-    const attemptedCookie = this.#cookieHeader!;
-    try { return await read(attemptedCookie); }
-    catch (error) {
-      // No loop: challenges and failed fresh sessions never cause more login attempts.
-      if (!hadSession) {
-        const freshError = freshSessionError(this.supplier.id, error);
-        this.#rememberRenewalFailure(freshError);
-        throw freshError;
-      }
-      if (!(error instanceof EmersonSessionExpiredError) || !this.#canAuthenticate()) throw error;
-      if (this.#cookieHeader === attemptedCookie) await this.#refreshSession(observe);
-      try { return await read(this.#cookieHeader!); }
+  async #withSessionRenewal<T>(read: (cookie: string) => Promise<T>, observe?: ObserveSignIn,
+    useVerifiedPage?: (cookie: string, page: import("playwright").Page) => Promise<T>): Promise<T> {
+    const previous = this.#cookieHeader;
+    if (previous) {
+      try { return await read(previous); }
       catch (error) {
-        const freshError = freshSessionError(this.supplier.id, error);
-        this.#rememberRenewalFailure(freshError);
-        throw freshError;
+        if (!(error instanceof EmersonSessionExpiredError) || !this.#canAuthenticate()) throw error;
       }
+    }
+    let pageResult: { value: T } | { error: unknown } | undefined;
+    if (this.#cookieHeader === previous) {
+      await this.#refreshSession(observe, useVerifiedPage && (async (header, page) => {
+        // Finish the cart before the login browser closes. Keep cart errors
+        // separate from login errors so a cart mutation is never replayed.
+        try { pageResult = { value: await useVerifiedPage(header, page) }; }
+        catch (error) { pageResult = { error }; }
+      }));
+    }
+    try {
+      if (pageResult && "error" in pageResult) throw pageResult.error;
+      return pageResult ? pageResult.value : await read(this.#cookieHeader!);
+    } catch (error) {
+      const freshError = freshSessionError(this.supplier.id, error);
+      this.#rememberRenewalFailure(freshError);
+      throw freshError;
     }
   }
 
-  async #refreshSession(observe?: ObserveSignIn): Promise<void> {
+  async #refreshSession(observe?: ObserveSignIn, usePage?: UseVerifiedEmersonPage): Promise<void> {
     if (!this.#canAuthenticate()) throw new EmersonSessionExpiredError(this.supplier.id);
     if (this.#renewalFailure && this.#renewalFailure.retryAt > this.#now()) {
       throw new SupplierAdapterError(this.supplier.id, this.#renewalFailure.kind,
@@ -333,7 +344,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     if (!this.#refreshPending) {
       this.#refreshPending = (async () => {
         try {
-          const cookie = await this.#authenticateSession({ username: this.#username!, password: this.#password!, supplierId: this.supplier.id, ...(observe ? { observe } : {}) });
+          const cookie = await this.#authenticateSession({ username: this.#username!, password: this.#password!, supplierId: this.supplier.id, ...(observe ? { observe } : {}) }, usePage);
           if (!cookie || /[\r\n]/.test(cookie) || cookie.length > 64_000) {
             throw new SupplierAdapterError(this.supplier.id, "login_failed", "Emerson authenticated session was not available", "renewed_session_unverified");
           }

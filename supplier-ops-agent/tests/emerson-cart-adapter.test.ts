@@ -296,6 +296,26 @@ test("provider unit path proves exact variant/quantity and saved customer shippi
   assert.doesNotMatch(JSON.stringify(result), /Example|Recipient|private|payment\//);
 });
 
+test("the normal Orders action prepares on the verified login page before its browser closes", async () => {
+  const harness = providerHarness({ signedInOrigin: "https://emersonecologics.com", existingAddress: true });
+  const adapter = new EmersonCatalogSupplierAdapter(supplier, { username: "fixture", password: "fixture",
+    authenticateSessionImpl: async (_input, usePage) => {
+      assert.ok(usePage);
+      await usePage("session=fixture", harness.page as unknown as Page);
+      harness.events.push("login-browser-closed");
+      return "session=fixture";
+    },
+    launchCartBrowserImpl: async () => { assert.fail("must not launch another browser after successful login"); },
+  });
+  const result = await adapter.prepareCart(command);
+  assert.equal(result.status, "prepared");
+  assert.deepEqual(result.items, [{ supplierSku: "DY0007", quantity: 1 }]);
+  assert.equal(result.orderSubmitted, false);
+  assert.equal(result.paymentSubmitted, false);
+  assert.equal(harness.events[0], "guarded-account-page");
+  assert.equal(harness.events.at(-1), "login-browser-closed");
+});
+
 test("an already saved exact customer address is reused without creating a duplicate", async () => {
   const harness = providerHarness({ existingAddress: true });
   const result = await prepareEmersonCart(command, "session=private", { launchBrowser: harness.launch });

@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { validEmersonCartTestTicket } from "./emerson-cart-ticket.ts";
+import { createEmersonPreparationHandoff } from "./emerson-preparation-handoff.ts";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { URL } from "node:url";
 
@@ -61,6 +62,7 @@ export type StartServerOptions = {
 };
 
 export function startServer(context: ServerContext, options: StartServerOptions) {
+  const cartHandoff = createEmersonPreparationHandoff();
   const preparations = new Map<string, Promise<{ fingerprint: string; receipt: SupplierCartPrepareReceipt }>>();
   let lastPublicObservation = -Infinity, observingPublicLogin = false;
   const observePublicLoginOnce = async (): Promise<EmersonPublicLoginObservation | null> => {
@@ -134,7 +136,7 @@ export function startServer(context: ServerContext, options: StartServerOptions)
     return "running";
   };
   const server = createServer((request, response) => {
-    void handleRequest(context, request, response, prepareOnce, observePublicLoginOnce, testCartOnce, readPhoto, key => observations.get(key));
+    void handleRequest(context, request, response, prepareOnce, observePublicLoginOnce, testCartOnce, readPhoto, key => observations.get(key), cartHandoff);
   });
 
   server.listen(options.port, options.host ?? "0.0.0.0");
@@ -144,7 +146,7 @@ export function startServer(context: ServerContext, options: StartServerOptions)
 async function handleRequest(context: ServerContext, request: IncomingMessage, response: ServerResponse,
   prepareOnce: (command: SupplierCartPrepareCommand) => Promise<SupplierCartPrepareReceipt>,
   observePublicLoginOnce: () => Promise<EmersonPublicLoginObservation | null>, testCartOnce: TestCartOnce, readPhoto: (id: string) => CartPhoto | undefined,
-  readObservation: (key: string) => SignInObservation | undefined): Promise<void> {
+  readObservation: (key: string) => SignInObservation | undefined, cartHandoff: ReturnType<typeof createEmersonPreparationHandoff>): Promise<void> {
   const url = new URL(request.url ?? "/", "http://localhost");
   if (url.pathname === "/intelligence" || url.pathname.startsWith("/api/intelligence")) {
     const authStatus = intelligenceAuthStatus(request, context);
@@ -195,7 +197,9 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
   }
 
   const cartTest = url.pathname === "/api/suppliers/emerson-cart-test";
-  if (request.method === "POST" && (cartTest || url.pathname === "/api/suppliers/cart-prepare")) {
+  const stageCart = url.pathname === "/api/suppliers/cart-stage";
+  const executeStaged = url.pathname === "/api/suppliers/cart-prepare-staged";
+  if (request.method === "POST" && (cartTest || stageCart || executeStaged || url.pathname === "/api/suppliers/cart-prepare")) {
     response.setHeader("Cache-Control", "no-store");
     const token = context.supplierCartPrepareToken;
     if (!token || token.length < 32 || token.length > 4096 || /[\r\n]/.test(token)
@@ -204,7 +208,8 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
     }
     const authorization = request.headers.authorization ?? "";
     const delegatedCartTest = cartTest && /^SynapseCart [1-9]\d{12}\.[A-Za-z0-9_-]{43}$/.test(authorization);
-    if (!delegatedCartTest && !safeSecretMatch(authorization, "Bearer " + token)) {
+    const grant = executeStaged && /^SynapsePrepare ([A-Za-z0-9_-]{43})$/.exec(authorization);
+    if (executeStaged ? !grant : !delegatedCartTest && !safeSecretMatch(authorization, "Bearer " + token)) {
       sendJson(response, 401, { error: "supplier_cart_prepare_unauthorized" }); return;
     }
     if (!/^application\/json(?:;.*)?$/i.test(String(request.headers["content-type"] ?? "").trim())) {
@@ -229,8 +234,21 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
     }
     if (url.search || !context.prepareSupplierCart) { sendJson(response, 503, { error: "supplier_cart_prepare_unavailable" }); return; }
     try {
+      if (executeStaged && grant) {
+        const input = await readJsonBody(request, 128) as { id?: unknown } | null;
+        const staged = input && Object.keys(input).length === 1 && typeof input.id === "string" ? cartHandoff.claim(grant[1], input.id) : null;
+        if (!staged) { sendJson(response, 401, { error: "cart_grant_unavailable" }); return; }
+        sendJson(response, 200, await prepareOnce(staged));
+        return;
+      }
       const command = parseSupplierCartPrepareCommand(await readJsonBody(request, 32768));
       if (!command) { sendJson(response, 400, { error: "supplier_cart_prepare_arguments_invalid" }); return; }
+      if (stageCart) {
+        const grant = cartHandoff.stage(command);
+        if (!grant) { sendJson(response, 503, { error: "supplier_cart_prepare_unavailable" }); return; }
+        sendJson(response, 201, { id: command.commandId, grant });
+        return;
+      }
       sendJson(response, 200, await prepareOnce(command));
     } catch { sendJson(response, 400, { error: "supplier_cart_prepare_arguments_invalid" }); }
     return;
