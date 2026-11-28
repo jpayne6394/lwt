@@ -411,7 +411,7 @@ export async function signInEmersonWithCredentials(input: {
       phase = "supplier_page_unavailable";
       progress("page_navigation");
       // Emerson publishes the apex host as its account sign-in origin.
-      await accountPage.goto("https://emersonecologics.com/login", { waitUntil: "domcontentloaded", timeout: 20_000 });
+      await accountPage.goto("https://emersonecologics.com/login", { waitUntil: "load", timeout: 60_000 });
       assertAccountUrl();
       const initialChallenge = await challenge();
       if (initialChallenge) throw new SupplierAdapterError(input.supplierId, initialChallenge, "Emerson account verification is required");
@@ -429,7 +429,7 @@ export async function signInEmersonWithCredentials(input: {
       if (formChallenge) throw new SupplierAdapterError(input.supplierId, formChallenge, "Emerson account verification is required");
       progress("consent_dialog");
       let cookieChoiceMade = await resolveEmersonCookieDialog(accountPage, input.supplierId);
-      const preparationDeadline = Date.now() + 45_000;
+      const preparationDeadline = Date.now() + 90_000;
       const preparationTimeout = (limit: number) => {
         const remaining = preparationDeadline - Date.now();
         if (remaining <= 0) throw new SupplierAdapterError(input.supplierId, "login_failed", "Emerson sign-in form did not stabilize", "login_form_unavailable");
@@ -477,7 +477,7 @@ export async function signInEmersonWithCredentials(input: {
         await reacquireEditableFields();
         if (await resolveLateCookie()) await reacquireEditableFields();
         if (refillEmail) {
-          const timeout = preparationTimeout(10_000);
+          const timeout = preparationTimeout(35_000);
           operation = "fill_email"; progress("fill_email");
           await email.fill(input.username, { timeout });
         }
@@ -485,7 +485,7 @@ export async function signInEmersonWithCredentials(input: {
         if (await resolveLateCookie()) await reacquireEditableFields();
         let values = await readValues();
         if (values[0] === input.username && (values[1] === "" || values[1] === input.password)) {
-          const timeout = preparationTimeout(10_000);
+          const timeout = preparationTimeout(35_000);
           operation = "fill_password"; progress("fill_password");
           await password.fill(input.password, { timeout });
           await reacquireEditableFields();

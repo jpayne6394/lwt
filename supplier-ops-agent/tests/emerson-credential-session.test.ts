@@ -46,7 +46,8 @@ function browserHarness(options: { beforeText?: string; afterText?: string; redi
   };
   const locator = (selector: string) => ({
     filter: () => locator(selector),
-    fill: async (value: string) => {
+    fill: async (value: string, settings: {timeout:number}) => {
+      assert(settings.timeout > 0 && settings.timeout <= 35_000);
       assert.equal(separateDialogOpen, false, "no credential may be filled through an unresolved separate dialog");
       const email = selector === "#email" || selector === "label:Email";
       assert(email || selector === "#password" || selector === "label:Password");
@@ -120,7 +121,8 @@ function browserHarness(options: { beforeText?: string; afterText?: string; redi
     };
   }
   const page = {
-    goto: async (target: string) => {
+    goto: async (target: string, settings?: {waitUntil:string; timeout:number}) => {
+      if (target === "https://emersonecologics.com/login" && settings) assert.deepEqual(settings, {waitUntil:"load", timeout:60_000});
       events.push(`goto:${target}`); url = options.redirect ?? target;
       if (options.navigationFailure) throw options.navigationFailure;
     },
@@ -255,9 +257,9 @@ test("expired initial readiness stops before any fill stage, credential entry, o
   context.mock.method(console, "warn", () => undefined); context.mock.timers.enable({ apis: ["Date", "setTimeout"] });
   let started!: () => void;
   const ready = new Promise<void>(resolve => { started = resolve; });
-  const harness = browserHarness({ initialReadinessDelayMs: 45_000, readinessDelayStarted: started });
+  const harness = browserHarness({ initialReadinessDelayMs: 90_000, readinessDelayStarted: started });
   const pending = assert.rejects(signInEmersonWithCredentials(input, harness.launch), SupplierAdapterError);
-  await ready; context.mock.timers.tick(45_000); await pending;
+  await ready; context.mock.timers.tick(90_000); await pending;
   assert.equal(harness.events.some(event => /^(?:fill:|activate:)/.test(event)), false);
   assert.equal(stages.some(stage => stage === "fill_email" || stage === "fill_password" || stage === "press_sign_in"), false);
 });
