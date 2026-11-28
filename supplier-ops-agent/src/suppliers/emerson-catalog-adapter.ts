@@ -472,6 +472,7 @@ async function authenticateEmersonPage(input: EmersonLoginInput,
   let operation: EmersonLoginOperation = "readiness";
   let failureCategory: EmersonLoginFailureCategory = "other";
   let visibleNotice: SessionNotice | undefined;
+  let verificationObserved = false;
   let controls: EmersonLoginControls | undefined;
   let page: import("playwright").Page | undefined;
   try {
@@ -481,6 +482,8 @@ async function authenticateEmersonPage(input: EmersonLoginInput,
     page = accountPage;
     const assertAccountUrl = () => assertSafeEmersonUrl(accountPage.url(), input.supplierId);
     const challenge = () => activeEmersonChallenge(accountPage);
+    let submitted = false;
+    let replyIssue: SupplierAuthIssue | undefined;
     try {
       // These controls were observed on the supplier's actual current sign-in page.
       phase = "supplier_page_unavailable";
@@ -628,7 +631,6 @@ async function authenticateEmersonPage(input: EmersonLoginInput,
       let onLoginDocument = true;
       const signInTraffic = { supplierWrites: 0, responses: 0, httpErrors: 0, networkFailures: 0 };
       const replyChecks: Promise<void>[] = [];
-      let replyIssue: SupplierAuthIssue | undefined;
       const isSupplierWrite = (request: import("playwright").Request) => onLoginDocument && request.method() === "POST"
         && ["emersonecologics.com", "www.emersonecologics.com"].includes(new URL(request.url()).hostname);
       accountPage.on("request", request => { if (isSupplierWrite(request)) signInTraffic.supplierWrites++; });
@@ -638,7 +640,9 @@ async function authenticateEmersonPage(input: EmersonLoginInput,
         if (response.status() >= 400) signInTraffic.httpErrors++;
         // Observe only error fields in ordinary replies to this one form submission.
         // Never log request bodies, response contents, session identifiers or provider URLs.
-        const check = observeEmersonLoginReply(response).then(issue => { if (issue) replyIssue = issue; });
+        const check = observeEmersonLoginReply(response).then(issue => {
+          if (issue && (!replyIssue || replyIssue === "mfa_required")) replyIssue = issue;
+        });
         replyChecks.push(check.catch(() => undefined));
       });
       accountPage.on("requestfailed", request => { if (isSupplierWrite(request)) signInTraffic.networkFailures++; });
@@ -652,6 +656,7 @@ async function authenticateEmersonPage(input: EmersonLoginInput,
       const finalChallenge = await challenge();
       if (finalChallenge) throw new SupplierAdapterError(input.supplierId, finalChallenge, "Emerson account verification is required");
       await signIn.click({ timeout: 15_000, noWaitAfter: true });
+      submitted = true;
       phase = "login_confirmation_missing";
       progress("account_confirmation");
       const verifyAccount = createEmersonAccountVerifier(accountPage, input.supplierId);
@@ -732,21 +737,29 @@ async function authenticateEmersonPage(input: EmersonLoginInput,
         console.info("[supplier-sign-in] Unconfirmed form submission", signInTraffic);
         throw new SupplierAdapterError(input.supplierId, "login_failed", "Emerson did not verify the saved account", "login_confirmation_missing");
       }
-      phase = "renewed_session_unverified";
-      progress("session_readback");
-      const cookies = await context.cookies(["https://emersonecologics.com/", "https://www.emersonecologics.com/"]);
-      const header = cookies.filter((cookie) => ["emersonecologics.com", "www.emersonecologics.com"].includes(cookie.domain.replace(/^\./, "").toLowerCase()))
-        .map((cookie) => `${cookie.name}=${cookie.value}`).join("; ");
-      if (!header) throw new SupplierAdapterError(input.supplierId, "login_failed", "Emerson did not provide an authenticated session", "renewed_session_unverified");
-      return { header, page: accountPage };
     } catch (error) {
-      progress("failure_diagnostics");
-      failureCategory = emersonLoginFailureCategory(error);
-      if (error instanceof SupplierAdapterError) throw error;
-      const activeChallenge = await challenge().catch(() => null);
-      throw new SupplierAdapterError(input.supplierId, activeChallenge ?? "login_failed", "Emerson saved account sign-in could not be completed",
-        activeChallenge === "two_factor_required" ? "mfa_required" : activeChallenge ? "challenge_required" : phase);
+      if (!(error instanceof SupplierAdapterError) || error.kind !== "two_factor_required" || !submitted || !input.observe) throw error;
+      verificationObserved = true;
+      const verifyAccount = createEmersonAccountVerifier(accountPage, input.supplierId);
+      // A supplier-confirmed sign-in may finish while this exact page is held. Never resubmit the form.
+      const verified = await observeHeldSignIn(accountPage, input.observe, visibleNotice ?? "code_requested", 120_000, 4_000, async () => {
+        if (replyIssue && replyIssue !== "mfa_required") throw error;
+        try { return await verifyAccount(); }
+        catch (pending) {
+          if (pending instanceof SupplierAdapterError && pending.kind === "two_factor_required") return false;
+          throw pending;
+        }
+      }).catch(() => false);
+      if (!verified || (replyIssue && replyIssue !== "mfa_required")) throw error;
     }
+    phase = "renewed_session_unverified";
+    progress("session_readback");
+    assertAccountUrl();
+    const cookies = await context.cookies(["https://emersonecologics.com/", "https://www.emersonecologics.com/"]);
+    const header = cookies.filter((cookie) => ["emersonecologics.com", "www.emersonecologics.com"].includes(cookie.domain.replace(/^\./, "").toLowerCase()))
+      .map((cookie) => `${cookie.name}=${cookie.value}`).join("; ");
+    if (!header) throw new SupplierAdapterError(input.supplierId, "login_failed", "Emerson did not provide an authenticated session", "renewed_session_unverified");
+    return { header, page: accountPage };
   } catch (error) {
     progress("failure_diagnostics");
     if (!(error instanceof SupplierAdapterError)) failureCategory = emersonLoginFailureCategory(error);
@@ -754,7 +767,7 @@ async function authenticateEmersonPage(input: EmersonLoginInput,
     const facts = await emersonInspectionDeadline(readEmersonLoginFailure(page, phase, errorKind, operation, failureCategory, controls, input), 3_000)
       .catch(() => ({ phase, errorKind, operation, failureCategory, inspection: "unavailable" }));
     console.warn("[supplier-auth] Emerson sign-in failed", facts);
-    if (page && input.observe) await holdVerificationFailure(page, error, input.observe, visibleNotice);
+    if (page && input.observe && !verificationObserved) await holdVerificationFailure(page, error, input.observe, visibleNotice);
     if (error instanceof SupplierAdapterError) throw error;
     const activeChallenge = page ? await activeEmersonChallenge(page).catch(() => null) : null;
     throw new SupplierAdapterError(input.supplierId, activeChallenge ?? "login_failed", "Emerson saved account sign-in could not be completed",

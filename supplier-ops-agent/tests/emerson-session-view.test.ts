@@ -15,3 +15,18 @@ test("the held page publishes only known notice types and reports closure", asyn
   assert.equal(classifySignInNotice("This site uses reCAPTCHA"), undefined);
   await observeHeldSignIn({...page,url:()=>"https://other.example"} as Page, ()=>assert.fail("foreign page"), "verification_unspecified", 0);
 });
+
+test("a held verification never resumes on cleared text alone, a refusal, or a different origin", async () => {
+  let origin = "https://emersonecologics.com", alert = "";
+  const page = {url: () => origin + "/account", isClosed: () => false,
+    locator: () => ({allInnerTexts: async () => [alert]})} as unknown as Page;
+  assert.equal(await observeHeldSignIn(page, () => {}, "code_requested", 0, 1, async () => false), false);
+  for (alert of ["Enter your verification code", "Security check failed", "Access denied"]) {
+    let reads = 0;
+    assert.equal(await observeHeldSignIn(page, () => {}, "code_requested", 0, 1, async () => { reads++; return true; }), false);
+    assert.equal(reads, 0);
+  }
+  alert = "";
+  assert.equal(await observeHeldSignIn(page, () => {}, "code_requested", 25, 1,
+    async () => { origin = "https://other.example"; return true; }), false);
+});

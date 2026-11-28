@@ -47,6 +47,7 @@ function browserHarness(options: { beforeText?: string; afterText?: string; redi
     return false;
   };
   const locator = (selector: string) => ({
+    allInnerTexts: async () => [],
     filter: () => locator(selector),
     fill: async (value: string, settings: {timeout:number}) => {
       assert(settings.timeout > 0 && settings.timeout <= 35_000);
@@ -123,6 +124,7 @@ function browserHarness(options: { beforeText?: string; afterText?: string; redi
     };
   }
   const page = {
+    isClosed: () => false,
     goto: async (target: string, settings?: {waitUntil:string; timeout:number}) => {
       if (target === "https://emersonecologics.com/login" && settings) assert.deepEqual(settings, {waitUntil:"domcontentloaded", timeout:60_000});
       events.push(`goto:${target}`); url = options.redirect ?? target;
@@ -189,6 +191,21 @@ function browserHarness(options: { beforeText?: string; afterText?: string; redi
   } as unknown as Browser;
   return { events, launch: async () => browser, pageCount: () => pageCount, page: page as unknown as Page, readinessChecks: () => readinessChecks, dialogInspectionTimeouts };
 }
+
+test("a completed supplier verification resumes the submitted login in the same browser", async () => {
+  const options = { afterText: "Enter verification code" };
+  const harness = browserHarness(options);
+  const held: boolean[] = [];
+  const header = await signInEmersonWithCredentials({ ...input, observe(event) {
+    held.push(event.open);
+    if (event.open) options.afterText = "Account";
+  } }, harness.launch);
+  assert.deepEqual(held, [true, false]);
+  assert.equal(harness.pageCount(), 1);
+  assert.equal(header, "session=private-renewed-cookie");
+  assert.equal(harness.events.filter(event => event === "activate:Sign in").length, 1);
+  assert.deepEqual(harness.events.slice(-2), ["read-verified-session", "browser-closed"]);
+});
 
 test("routine Emerson login uses only the observed form and returns the verified supplier-scoped session", async () => {
   const harness = browserHarness();

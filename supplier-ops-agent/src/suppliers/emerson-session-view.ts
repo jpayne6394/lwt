@@ -18,7 +18,7 @@ export function classifySignInNotice(text: string): SessionNotice | undefined {
 
 // Observe the same top-level page. There is deliberately no input, navigation or retry channel.
 export async function observeHeldSignIn(page: Page, publish: ObserveSignIn, initial: SessionNotice,
-  durationMs = 120_000, intervalMs = 4_000) {
+  durationMs = 120_000, intervalMs = 4_000, verifyAccount?: () => Promise<boolean>): Promise<boolean> {
   const end = Date.now() + durationMs;
   const expiresAt = new Date(end).toISOString();
   let notice = initial;
@@ -27,15 +27,19 @@ export async function observeHeldSignIn(page: Page, publish: ObserveSignIn, init
     try { return !page.isClosed() && ["https://emersonecologics.com", "https://www.emersonecologics.com"].includes(new URL(page.url()).origin); }
     catch { return false; }
   };
-  if (!permitted()) return;
+  if (!permitted()) return false;
   try {
     do {
       const alerts = page.locator('[role="alert"]:visible, [aria-live="assertive"]:visible, [role="dialog"]:visible');
-      const content = await alerts.allInnerTexts().catch(() => []);
+      const content = await alerts.allInnerTexts().catch(() => undefined);
       if (!permitted()) break;
-      const current = classifySignInNotice(content.join(" ").slice(0, 8192));
+      const current = content && classifySignInNotice(content.join(" ").slice(0, 8192));
       if (current) { notice = current; observedAt = new Date().toISOString(); }
       publish({ notice, observedAt, expiresAt, open: true });
+      if (verifyAccount) {
+        if (notice !== "code_requested") return false;
+        if (content && !current && await verifyAccount() && permitted() && Date.now() <= end) return true;
+      }
       const remaining = end - Date.now();
       if (remaining <= 0) break;
       await new Promise(resolve => setTimeout(resolve, Math.min(intervalMs, remaining)));
@@ -43,4 +47,5 @@ export async function observeHeldSignIn(page: Page, publish: ObserveSignIn, init
   } finally {
     publish({ notice, observedAt, expiresAt, open: false });
   }
+  return false;
 }
