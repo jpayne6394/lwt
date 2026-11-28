@@ -42,9 +42,9 @@ export function supplierBrowserMode(platform = process.platform): SupplierBrowse
 }
 
 /** One browser process at a time, including startup prewarming; callers retain isolated contexts. */
-export function createSerializedSupplierBrowserLauncher(launch: () => Promise<Browser>, queueTimeoutMs = 45_000): () => Promise<Browser> {
+export function createSerializedSupplierBrowserLauncher(launch: (mode?: SupplierBrowserMode) => Promise<Browser>, queueTimeoutMs = 45_000): (mode?: SupplierBrowserMode) => Promise<Browser> {
   let previous = Promise.resolve();
-  return async () => {
+  return async (mode) => {
     let release!: () => void;
     const available = previous;
     const occupied = new Promise<void>((resolve) => { release = resolve; });
@@ -59,7 +59,7 @@ export function createSerializedSupplierBrowserLauncher(launch: () => Promise<Br
       throw startupFailure("queue", error);
     } finally { clearTimeout(timeout); }
     let browser: Browser;
-    try { browser = await launch(); }
+    try { browser = await launch(mode); }
     catch (error) { release(); throw error; }
     let closing: Promise<void> | undefined;
     let closeStarted = false;
@@ -83,11 +83,12 @@ export function createSerializedSupplierBrowserLauncher(launch: () => Promise<Br
   };
 }
 
-async function launchBrowserProcess(): Promise<Browser> {
+async function launchBrowserProcess(mode = supplierBrowserMode()): Promise<Browser> {
   let stage: BrowserLaunchStage = "load_playwright";
   try {
+    if (process.env.RENDER === "true") process.env.PLAYWRIGHT_BROWSERS_PATH = "0";
     const { chromium: playwrightChromium } = await import("playwright");
-    if (supplierBrowserMode() === "managed") {
+    if (mode === "managed") {
       stage = "launch";
       return await playwrightChromium.launch({ headless: true, timeout: 45_000 });
     }
@@ -105,6 +106,10 @@ async function launchBrowserProcess(): Promise<Browser> {
 
 const serializedLaunch = createSerializedSupplierBrowserLauncher(launchBrowserProcess);
 export async function launchSupplierBrowser(): Promise<Browser> { return serializedLaunch(); }
+
+export function launchEmersonBrowserRuntime(): Promise<Browser> {
+  return serializedLaunch(process.env.RENDER === "true" ? "managed" : supplierBrowserMode());
+}
 
 /**
  * Extracts and starts the supplier browser so the first protected supplier

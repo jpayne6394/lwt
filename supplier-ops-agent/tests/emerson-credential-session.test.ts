@@ -122,7 +122,7 @@ function browserHarness(options: { beforeText?: string; afterText?: string; redi
   }
   const page = {
     goto: async (target: string, settings?: {waitUntil:string; timeout:number}) => {
-      if (target === "https://emersonecologics.com/login" && settings) assert.deepEqual(settings, {waitUntil:"load", timeout:60_000});
+      if (target === "https://emersonecologics.com/login" && settings) assert.deepEqual(settings, {waitUntil:"domcontentloaded", timeout:60_000});
       events.push(`goto:${target}`); url = options.redirect ?? target;
       if (options.navigationFailure) throw options.navigationFailure;
     },

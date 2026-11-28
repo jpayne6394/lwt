@@ -1,5 +1,5 @@
 import type { Browser, Locator, Page } from "playwright";
-import { launchSupplierBrowser } from "./browser-launcher.ts";
+import { launchEmersonBrowserRuntime as launchSupplierBrowser } from "./browser-launcher.ts";
 import { cartPrepareReceipt, type SupplierCartPrepareCommand, type SupplierCartPrepareReceipt, type SupplierCartPrepareReason } from "./cart-preparation.ts";
 import { activeEmersonChallenge, createEmersonAccountVerifier, EmersonSessionExpiredError, emersonSessionCookies } from "./emerson-catalog-adapter.ts";
 import { SupplierAdapterError } from "./types.ts";
@@ -245,6 +245,10 @@ export async function readEmersonCartItems(page: Page): Promise<CartItem[]> {
 async function openEmersonCartBrowser(browser: Browser, cookie: string, cartOnly = false): Promise<Page> {
   const context = await browser.newContext({ serviceWorkers: "block" });
   await context.addCookies(emersonSessionCookies(cookie));
+  return openEmersonCartPage(await context.newPage(), cartOnly, context);
+}
+
+async function openEmersonCartPage(page: Page, cartOnly: boolean, context = page.context()) {
   await context.route("**/*", async (route) => {
     const request = route.request();
     if (request.isNavigationRequest() && request.frame().parentFrame() === null) {
@@ -256,7 +260,6 @@ async function openEmersonCartBrowser(browser: Browser, cookie: string, cartOnly
     if (!emersonCartRequestAllowed(request.url(), request.method(), request.postData() ?? "")) return route.abort("blockedbyclient");
     return route.continue();
   });
-  const page = await context.newPage();
   page.setDefaultTimeout(5_000);
   await page.goto(`${ORIGIN}/shop`, { waitUntil: "domcontentloaded", timeout: 20_000 });
   assertEmersonCartNavigation(page.url());
@@ -278,7 +281,7 @@ async function verifyEmptyEmersonCart(page: Page) {
   const emptyCart = page.getByRole("button", { name: /^Cart\s*\(0\)$/ });
   if (!(await emptyCart.isVisible().catch(() => false))) throw new CartStop("cart_not_verified");
   await emptyCart.click({ timeout: 5_000 });
-  if (!(await page.getByText("Your cart is empty", { exact: true }).isVisible().catch(() => false))) throw new CartStop("cart_not_verified");
+  await page.getByText("Your cart is empty", { exact: true }).waitFor({ state: "visible", timeout: 10_000 });
 }
 
 const testItem = { supplierSku: "DY0007", packageHint: "300 tablets", quantity: 1 };
@@ -289,14 +292,27 @@ export type CartTestStatus = "passed" | "existing_cart" | "not_added" | "cleanup
 /** Uses the normal product builder, then verifies and removes just the test line on View cart. */
 export async function testEmersonCart(cookie: string, launch = launchSupplierBrowser): Promise<CartTestStatus> {
   const browser = await launch();
+  try { return await runEmersonCartTest(() => openEmersonCartBrowser(browser, cookie, true)); }
+  finally { await browser.close().catch(() => undefined); }
+}
+
+export function testSignedInEmersonCart(page: Page): Promise<CartTestStatus> {
+  return runEmersonCartTest(() => openEmersonCartPage(page, true));
+}
+
+async function runEmersonCartTest(openPage: () => Promise<Page>): Promise<CartTestStatus> {
   let attemptedAdd = false;
+  let stage = "account";
   try {
-    const page = await openEmersonCartBrowser(browser, cookie, true);
+    const page = await openPage();
+    stage = "initial_empty";
     await verifyEmptyEmersonCart(page);
+    stage = "product";
     try {
       await addExactEmersonItem(page, testItem, 1, async () => {
         if (!await visible(page.getByRole("button", { name: /^Cart\s*\(0\)$/ }))) throw new CartStop("unexpected_existing_cart");
         attemptedAdd = true;
+        stage = "add";
       });
     } catch (error) {
       if (!attemptedAdd) throw error;
@@ -306,6 +322,7 @@ export async function testEmersonCart(cookie: string, launch = launchSupplierBro
     await page.getByRole("spinbutton", { name: "Item quantity widget", exact: true }).first().waitFor({state:"visible", timeout:15_000});
     const items = await readEmersonCartItems(page);
     if (!items.some(item => item.supplierSku === testItem.supplierSku && item.quantity === 1)) return "cleanup_unverified";
+    stage = "remove";
     const exactRow = page.locator('div[data-e2e$="-wrapper"]').filter({
       has: page.locator('a[href$="/DY0007"]'),
     }).filter({has: page.getByRole("spinbutton", {name:"Item quantity widget", exact:true})});
@@ -316,6 +333,7 @@ export async function testEmersonCart(cookie: string, launch = launchSupplierBro
     await assertBuildPage(page);
     await remove.click({timeout:8_000});
     await exactRow.waitFor({state:"detached", timeout:15_000});
+    stage = "final_empty";
     await navigate(page, `${ORIGIN}/shop`);
     await page.getByRole("button", { name: /^Cart\s*\(\d+\)$/ }).waitFor({state:"visible", timeout:20_000});
     if (await visible(page.getByRole("button", {name: /^Cart\s*\([1-9]\d*\)$/}))) {
@@ -327,6 +345,7 @@ export async function testEmersonCart(cookie: string, launch = launchSupplierBro
     await verifyEmptyEmersonCart(page);
     return "passed";
   } catch (error) {
+    console.info("[supplier-cart-test] Stopped at", stage);
     if (attemptedAdd) return "cleanup_unverified";
     if (error instanceof EmersonSessionExpiredError) throw error;
     if (error instanceof CartStop && error.reason === "unexpected_existing_cart") return "existing_cart";
@@ -334,9 +353,7 @@ export async function testEmersonCart(cookie: string, launch = launchSupplierBro
     if (error instanceof CartStop && error.reason === "verification_required") return "challenge_required";
     if (error instanceof CartStop && error.reason === "two_factor_required") return "mfa_required";
     if (error instanceof SupplierAdapterError) throw error;
-    return "not_added";
-  } finally {
-    await browser.close().catch(() => undefined);
+    return stage === "account" ? "unavailable" : "not_added";
   }
 }
 

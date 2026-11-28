@@ -1,5 +1,5 @@
 import { normalizeSupplierRecord } from "./normalization.ts";
-import { launchSupplierBrowser } from "./browser-launcher.ts";
+import { launchEmersonBrowserRuntime as launchSupplierBrowser } from "./browser-launcher.ts";
 import type {
   SupplierAdapter,
   SupplierAdapterContext,
@@ -98,11 +98,22 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
 
   async testCart(): Promise<import("./emerson-cart-adapter.ts").CartTestStatus> {
     if (!this.#cookieHeader && !this.#canAuthenticate()) return "auth_required";
-    const { testEmersonCart } = await import("./emerson-cart-adapter.ts");
+    const { testEmersonCart, testSignedInEmersonCart } = await import("./emerson-cart-adapter.ts");
     try {
-      return await this.#withSessionRenewal(cookie => testEmersonCart(cookie));
+      if (!this.#canAuthenticate()) return await this.#withSessionRenewal(cookie => testEmersonCart(cookie));
+      if (this.#renewalFailure && this.#renewalFailure.retryAt > this.#now()) {
+        throw new SupplierAdapterError(this.supplier.id, this.#renewalFailure.kind, "Saved login is paused", this.#renewalFailure.authIssue);
+      }
+      // The explicit saved-login test uses a fresh login once, then the very same account page and session.
+      return await withEmersonLogin({ username: this.#username!, password: this.#password!, supplierId: this.supplier.id },
+        launchSupplierBrowser, async (header, page) => {
+          this.#cookieHeader = header;
+          this.#renewalFailure = undefined;
+          return testSignedInEmersonCart(page);
+        });
     } catch (error) {
-      const issue = authenticationIssue(error, "login_confirmation_missing");
+      if (error instanceof SupplierAdapterError && (!this.#renewalFailure || this.#renewalFailure.retryAt <= this.#now())) this.#rememberRenewalFailure(error);
+      const issue = authenticationIssue(error, "supplier_page_unavailable");
       if (issue === "mfa_required" || issue === "challenge_required" || issue === "credentials_rejected" || issue === "login_confirmation_missing") return issue;
       return issue === "login_form_unavailable" ? "auth_required" : "unavailable";
     }
@@ -377,6 +388,7 @@ function emersonAuthProgress(flow: "authentication" | "session_probe" | "saved_l
 }
 
 function emersonLoginFailureCategory(error: unknown): EmersonLoginFailureCategory {
+  if (error instanceof AggregateError && error.errors.length && error.errors.every(cause => emersonLoginFailureCategory(cause) === "timeout")) return "timeout";
   if (!(error instanceof Error)) return "other";
   // Categorize without emitting provider text. An intercepted click often arrives as a TimeoutError.
   if (/intercepts? (?:pointer )?events|intercepted.*(?:pointer|click)|another element.*(?:obscur|cover)/i.test(error.message)) return "pointer_intercepted";
@@ -389,19 +401,37 @@ function emersonLoginFailureCategory(error: unknown): EmersonLoginFailureCategor
 export async function signInEmersonWithCredentials(input: {
   username: string; password: string; supplierId: string;
 }, launchBrowser: typeof launchSupplierBrowser = launchSupplierBrowser): Promise<string> {
+  return withEmersonLogin(input, launchBrowser, async header => header);
+}
+
+async function withEmersonLogin<T>(input: { username: string; password: string; supplierId: string },
+  launchBrowser: typeof launchSupplierBrowser, useVerifiedPage: (header: string, page: import("playwright").Page) => Promise<T>): Promise<T> {
   const progress = emersonAuthProgress("saved_login");
   progress("start");
   progress("browser_launch");
   const browser = await launchEmersonBrowser(input.supplierId, launchBrowser).catch(error => { progress("failed"); throw error; });
+  let completed = false;
+  try {
+    const { header, page } = await authenticateEmersonPage(input, browser, progress);
+    completed = true;
+    return await useVerifiedPage(header, page);
+  } finally {
+    progress("browser_close");
+    await browser.close().catch(() => undefined);
+    progress(completed ? "complete" : "failed");
+  }
+}
+
+async function authenticateEmersonPage(input: { username: string; password: string; supplierId: string },
+  browser: import("playwright").Browser, progress: ReturnType<typeof emersonAuthProgress>) {
   let phase: SupplierAuthIssue = "browser_context_failed";
   let operation: EmersonLoginOperation = "readiness";
   let failureCategory: EmersonLoginFailureCategory = "other";
   let controls: EmersonLoginControls | undefined;
   let page: import("playwright").Page | undefined;
-  let failed = false;
   try {
     progress("browser_context");
-    const context = await browser.newContext();
+    const context = await browser.newContext({ serviceWorkers: "block" });
     const accountPage = await context.newPage();
     page = accountPage;
     const assertAccountUrl = () => assertSafeEmersonUrl(accountPage.url(), input.supplierId);
@@ -411,7 +441,13 @@ export async function signInEmersonWithCredentials(input: {
       phase = "supplier_page_unavailable";
       progress("page_navigation");
       // Emerson publishes the apex host as its account sign-in origin.
-      await accountPage.goto("https://emersonecologics.com/login", { waitUntil: "load", timeout: 60_000 });
+      const response = await accountPage.goto("https://emersonecologics.com/login", { waitUntil: "domcontentloaded", timeout: 60_000 });
+      if (response) {
+        const status = response.status();
+        console.info("[supplier-sign-in] Login document status", status);
+        if (status === 401 || status === 403 || status === 429) throw new SupplierAdapterError(input.supplierId, "verification_required", "Supplier declined the sign-in page", "challenge_required");
+        if (!response.ok()) throw new SupplierAdapterError(input.supplierId, "login_failed", "Supplier login page unavailable", "supplier_page_unavailable");
+      }
       assertAccountUrl();
       const initialChallenge = await challenge();
       if (initialChallenge) throw new SupplierAdapterError(input.supplierId, initialChallenge, "Emerson account verification is required");
@@ -583,7 +619,7 @@ export async function signInEmersonWithCredentials(input: {
       const header = cookies.filter((cookie) => ["emersonecologics.com", "www.emersonecologics.com"].includes(cookie.domain.replace(/^\./, "").toLowerCase()))
         .map((cookie) => `${cookie.name}=${cookie.value}`).join("; ");
       if (!header) throw new SupplierAdapterError(input.supplierId, "login_failed", "Emerson did not provide an authenticated session", "renewed_session_unverified");
-      return header;
+      return { header, page: accountPage };
     } catch (error) {
       progress("failure_diagnostics");
       failureCategory = emersonLoginFailureCategory(error);
@@ -593,18 +629,16 @@ export async function signInEmersonWithCredentials(input: {
         activeChallenge === "two_factor_required" ? "mfa_required" : activeChallenge ? "challenge_required" : phase);
     }
   } catch (error) {
-    failed = true;
     progress("failure_diagnostics");
     if (!(error instanceof SupplierAdapterError)) failureCategory = emersonLoginFailureCategory(error);
-    await emersonInspectionDeadline(logEmersonLoginFailure(page, phase, error instanceof SupplierAdapterError ? error.kind : "login_failed", operation, failureCategory, controls, input), 2_000).catch(() => undefined);
+    const errorKind = error instanceof SupplierAdapterError ? error.kind : "login_failed";
+    const facts = await emersonInspectionDeadline(readEmersonLoginFailure(page, phase, errorKind, operation, failureCategory, controls, input), 3_000)
+      .catch(() => ({ phase, errorKind, operation, failureCategory, inspection: "unavailable" }));
+    console.warn("[supplier-auth] Emerson sign-in failed", facts);
     if (error instanceof SupplierAdapterError) throw error;
     const activeChallenge = page ? await activeEmersonChallenge(page).catch(() => null) : null;
     throw new SupplierAdapterError(input.supplierId, activeChallenge ?? "login_failed", "Emerson saved account sign-in could not be completed",
       activeChallenge === "two_factor_required" ? "mfa_required" : activeChallenge ? "challenge_required" : phase);
-  } finally {
-    progress("browser_close");
-    await browser.close().catch(() => undefined);
-    progress(failed ? "failed" : "complete");
   }
 }
 
@@ -692,7 +726,7 @@ async function visibleEmersonLoginField(page: import("playwright").Page, label: 
 }
 
 /** Failure-only structure diagnostics. Never log page text, field values, URLs, account IDs or provider errors. */
-async function logEmersonLoginFailure(page: import("playwright").Page | undefined, phase: SupplierAuthIssue, errorKind: SupplierAdapterError["kind"],
+async function readEmersonLoginFailure(page: import("playwright").Page | undefined, phase: SupplierAuthIssue, errorKind: SupplierAdapterError["kind"],
   operation: EmersonLoginOperation, failureCategory: EmersonLoginFailureCategory, controls?: EmersonLoginControls,
   expected?: { username: string; password: string }) {
   const present = async (locator: () => import("playwright").Locator) => {
@@ -717,7 +751,7 @@ async function logEmersonLoginFailure(page: import("playwright").Page | undefine
     page ? inspectEmersonLoginDialog(page).catch(() => ({ category: "unavailable" as const, buttonClass: "none" as const, visibleDialog: null })) : null,
   ]);
   const bodyLength = pageText?.length ?? null;
-  console.warn("[supplier-auth] Emerson sign-in failed", { phase, errorKind, operation, failureCategory, pageKind, bodyLength,
+  return { phase, errorKind, operation, failureCategory, pageKind, bodyLength,
     emailMatchesExpected, passwordMatchesExpected, emailNativeValidity: null, passwordNativeValidity: null, signInState: null, visibleDialog: dialogState?.visibleDialog ?? null,
     dialogCategory: dialogState?.category ?? "unavailable", dialogButtonClass: dialogState?.buttonClass ?? "none",
     pageErrorCategory: pageText === null ? "unavailable" : emersonLoginPageErrorCategory(pageText),
@@ -733,7 +767,7 @@ async function logEmersonLoginFailure(page: import("playwright").Page | undefine
     emailEnabled: await enabled(controls?.email), emailEditable: await editable(controls?.email),
     passwordEnabled: await enabled(controls?.password), passwordEditable: await editable(controls?.password),
     signInEnabled: await enabled(controls?.signIn),
-  });
+  };
 }
 
 export function emersonLoginPageErrorCategory(text: string): "none" | "credentials_rejected" | "field_validation" | "generic_provider_error"
