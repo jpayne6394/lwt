@@ -132,6 +132,10 @@ export async function createRuntime() {
       const adapter = adapters.find(candidate => candidate.supplier.id === command.supplierKey);
       return adapter?.prepareCart ? adapter.prepareCart(command) : null;
     },
+    testEmersonCart: async () => {
+      const adapter = adapters.find(candidate => candidate.supplier.id === "emerson-ecologics");
+      return adapter?.testCart ? adapter.testCart() : "unavailable";
+    },
     sourceRevision: config.sourceRevision,
     checkSupplierAuthentication,
   };

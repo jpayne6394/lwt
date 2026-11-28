@@ -17,6 +17,9 @@ import { parseSupplierCartPrepareCommand, cartPrepareReceipt, safeCartPrepareRec
   type SupplierCartPrepareCommand, type SupplierCartPrepareReceipt } from "../suppliers/cart-preparation.ts";
 import { observePublicEmersonLogin, projectPublicLoginObservation, type EmersonPublicLoginObservation } from "../suppliers/emerson-public-login-observer.ts";
 
+type CartTestStatus = import("../suppliers/emerson-cart-adapter.ts").CartTestStatus;
+type TestCartOnce = (id: string, readOnly: boolean) => CartTestStatus | "running" | "busy" | "unrecorded";
+
 export type ServerContext = {
   repository: SupplierOpsRepository;
   suppliers: SupplierConfig[];
@@ -32,6 +35,7 @@ export type ServerContext = {
   supplierRunToken?: string;
   supplierReadToken?: string;
   supplierCartPrepareToken?: string;
+  testEmersonCart?: () => Promise<CartTestStatus>;
   observePublicEmersonLogin?: () => Promise<EmersonPublicLoginObservation>;
   prepareSupplierCart?: (command: SupplierCartPrepareCommand) => Promise<SupplierCartPrepareReceipt | null>;
   sourceRevision?: string;
@@ -69,7 +73,7 @@ export function startServer(context: ServerContext, options: StartServerOptions)
       return previous.fingerprint === requestHash ? previous.receipt : cartPrepareReceipt(command, "blocked", "source_changed");
     }
     // No eviction: a process may refuse new work, never forget a mutation and replay it.
-    if (preparing || preparations.size >= 1000) return cartPrepareReceipt(command, "blocked", "worker_unavailable");
+    if (preparing || cleanupPending || preparations.size >= 1000) return cartPrepareReceipt(command, "blocked", "worker_unavailable");
     preparing = true;
     const pending = (async () => {
       let receipt: SupplierCartPrepareReceipt;
@@ -83,8 +87,26 @@ export function startServer(context: ServerContext, options: StartServerOptions)
     preparations.set(command.commandId, pending);
     return (await pending).receipt;
   };
+  const cartTests = new Map<string, CartTestStatus | "running">();
+  let cleanupPending = false;
+  const testCartOnce: TestCartOnce = (id, readOnly) => {
+    const previous = cartTests.get(id);
+    if (previous) return previous;
+    if (readOnly) return "unrecorded";
+    if (preparing || cleanupPending || cartTests.size >= 1000) return "busy";
+    if (!context.testEmersonCart) return "unavailable";
+    preparing = true;
+    cartTests.set(id, "running");
+    void Promise.resolve().then(() => context.testEmersonCart!()).catch(() => "cleanup_unverified" as const)
+      .then(result => {
+        cartTests.set(id, result);
+        cleanupPending = result === "cleanup_unverified";
+        preparing = false;
+      });
+    return "running";
+  };
   const server = createServer((request, response) => {
-    void handleRequest(context, request, response, prepareOnce, observePublicLoginOnce);
+    void handleRequest(context, request, response, prepareOnce, observePublicLoginOnce, testCartOnce);
   });
 
   server.listen(options.port, options.host ?? "0.0.0.0");
@@ -93,7 +115,7 @@ export function startServer(context: ServerContext, options: StartServerOptions)
 
 async function handleRequest(context: ServerContext, request: IncomingMessage, response: ServerResponse,
   prepareOnce: (command: SupplierCartPrepareCommand) => Promise<SupplierCartPrepareReceipt>,
-  observePublicLoginOnce: () => Promise<EmersonPublicLoginObservation | null>): Promise<void> {
+  observePublicLoginOnce: () => Promise<EmersonPublicLoginObservation | null>, testCartOnce: TestCartOnce): Promise<void> {
   const url = new URL(request.url ?? "/", "http://localhost");
   if (url.pathname === "/intelligence" || url.pathname.startsWith("/api/intelligence")) {
     const authStatus = intelligenceAuthStatus(request, context);
@@ -143,7 +165,8 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
     return;
   }
 
-  if (request.method === "POST" && url.pathname === "/api/suppliers/cart-prepare") {
+  const cartTest = url.pathname === "/api/suppliers/emerson-cart-test";
+  if (request.method === "POST" && (cartTest || url.pathname === "/api/suppliers/cart-prepare")) {
     response.setHeader("Cache-Control", "no-store");
     const token = context.supplierCartPrepareToken;
     if (!token || token.length < 32 || token.length > 4096 || /[\r\n]/.test(token)
@@ -155,6 +178,19 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
     }
     if (!/^application\/json(?:;.*)?$/i.test(String(request.headers["content-type"] ?? "").trim())) {
       sendJson(response, 415, { error: "supplier_cart_prepare_content_type_required" }); return;
+    }
+    if (cartTest) {
+      try {
+        const value = await readJsonBody(request, 256) as {id?: unknown; action?: unknown} | null;
+        if (url.search || !value || Object.keys(value).length !== 2 || typeof value.id !== "string"
+          || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(value.id)
+          || (value.action !== "start" && value.action !== "status")) {
+          sendJson(response, 400, {error:"invalid_cart_test"}); return;
+        }
+        const status = testCartOnce(value.id, value.action === "status");
+        sendJson(response, status === "running" ? 202 : 200, {id:value.id, status});
+      } catch { sendJson(response, 400, {error:"invalid_cart_test"}); }
+      return;
     }
     if (url.search || !context.prepareSupplierCart) { sendJson(response, 503, { error: "supplier_cart_prepare_unavailable" }); return; }
     try {

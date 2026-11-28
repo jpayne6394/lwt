@@ -96,6 +96,18 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     }
   }
 
+  async testCart(): Promise<import("./emerson-cart-adapter.ts").CartTestStatus> {
+    if (!this.#cookieHeader && !this.#canAuthenticate()) return "auth_required";
+    const { testEmersonCart } = await import("./emerson-cart-adapter.ts");
+    try {
+      return await this.#withSessionRenewal(cookie => testEmersonCart(cookie));
+    } catch (error) {
+      const issue = authenticationIssue(error, "login_confirmation_missing");
+      if (issue === "mfa_required" || issue === "challenge_required" || issue === "credentials_rejected" || issue === "login_confirmation_missing") return issue;
+      return issue === "login_form_unavailable" ? "auth_required" : "unavailable";
+    }
+  }
+
   async verifyLogin(): Promise<SupplierConnectionCheck> {
     if (!this.#cookieHeader && !this.#canAuthenticate()) {
       return this.#check("not_configured", `${this.supplier.name} needs a one-time browser session connection.`);

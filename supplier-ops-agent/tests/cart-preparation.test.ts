@@ -64,3 +64,21 @@ test("adapter failure produces only an unknown receipt, never provider text or a
     assert.doesNotMatch(JSON.stringify(result), /private|password|customer address/);
   });
 });
+
+test("test-cart status is read-only, requires build access and never replays an existing test", async () => {
+  let calls = 0;
+  await withServer({testEmersonCart: async () => { calls++; return "passed"; }}, async base => {
+    const send = (action: string, auth = token, extra = {}) => fetch(base + "/api/suppliers/emerson-cart-test", {
+      method: "POST", headers: { authorization: "Bearer " + auth, "content-type": "application/json" },
+      body: JSON.stringify({id:command.commandId, action, ...extra}),
+    });
+    assert.equal((await send("start", read)).status, 401);
+    assert.equal((await send("start", token, { items:command.items })).status, 400);
+    assert.equal((await (await send("status")).json()).status, "unrecorded");
+    assert.equal(calls, 0);
+    assert.equal((await (await send("start")).json()).status, "running");
+    assert.equal((await (await send("status")).json()).status, "passed");
+    assert.equal((await (await send("start")).json()).status, "passed");
+    assert.equal(calls, 1);
+  });
+});

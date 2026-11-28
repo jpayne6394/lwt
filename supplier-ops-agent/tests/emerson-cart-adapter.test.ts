@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Browser, Page } from "playwright";
-import { assertEmersonCartNavigation, emersonCartRequestAllowed, emersonCartItemsMatch, emersonShippingTextMatches, readEmersonCartItems, prepareEmersonCart } from "../src/suppliers/emerson-cart-adapter.ts";
+import { assertEmersonCartNavigation, emersonCartRequestAllowed, emersonCartItemsMatch, emersonShippingTextMatches, readEmersonCartItems, prepareEmersonCart, testEmersonCart } from "../src/suppliers/emerson-cart-adapter.ts";
 import { EmersonCatalogSupplierAdapter, EmersonSessionExpiredError } from "../src/suppliers/emerson-catalog-adapter.ts";
 import { cartPrepareReceipt, type SupplierCartPrepareCommand } from "../src/suppliers/cart-preparation.ts";
 import { SupplierAdapterError } from "../src/suppliers/types.ts";
@@ -120,7 +120,7 @@ test("positive pre-mutation expiry can renew once, but challenge and unknown car
 
 /** Unit-only deterministic DOM model of the observed controls; this is not live supplier evidence. */
 function providerHarness(options: { existingCart?: boolean; noEmptyProof?: boolean; wrongVariant?: boolean; shippingMismatch?: boolean;
-  loseShippingOnReload?: boolean; addFailure?: boolean; challenge?: string; expired?: boolean; existingAddress?: boolean } = {}) {
+  loseShippingOnReload?: boolean; addFailure?: boolean; challenge?: string; expired?: boolean; existingAddress?: boolean; missingRemove?: boolean } = {}) {
   const events: string[] = [];
   let url = "about:blank", popover = false, packageOpen = false, sku = "DY0001", quantity = "1", modalOpen = false;
   let billingSame = true, addressSaved = Boolean(options.existingAddress), selected = false, shippingVisits = 0;
@@ -142,7 +142,7 @@ function providerHarness(options: { existingCart?: boolean; noEmptyProof?: boole
     };
     const self: any = {
       first: () => self,
-      filter: (spec: { hasText?: RegExp | string }) => kind === "buttons" ? loc("package") : self,
+      filter: (spec: { hasText?: RegExp | string }) => kind === "buttons" ? loc("package") : kind === "rows" ? loc("row") : self,
       isVisible: async () => isVisible(), isEnabled: async () => true, isEditable: async () => true,
       isDisabled: async () => kind === "country", isChecked: async () => kind === "billing" ? billingSame : selected,
       count: async () => kind === "never" ? 0 : kind === "radio" && !addressSaved ? 0 : 1,
@@ -173,6 +173,10 @@ function providerHarness(options: { existingCart?: boolean; noEmptyProof?: boole
       uncheck: async () => { assert.equal(kind, "billing"); billingSame = false; events.push("billing-separated"); },
       check: async () => { assert.equal(kind, "radio"); assert.equal(billingSame, false); selected = true; events.push("select-patient-address"); },
       click: async () => {
+        if (kind === "remove") {
+          assert.equal(cart[index].supplierSku, "DY0007"); assert.equal(cart[index].quantity, 1);
+          events.push("remove:DY0007"); cart.splice(index, 1); return;
+        }
         if (kind === "cartbutton") { popover = true; return; }
         if (kind === "package") { packageOpen = true; return; }
         if (kind === "option") { sku = options.wrongVariant ? "DY0001" : "DY0007"; packageOpen = false; return; }
@@ -213,6 +217,7 @@ function providerHarness(options: { existingCart?: boolean; noEmptyProof?: boole
         assert.fail(`unobserved selector ${selector}`);
       },
       getByRole: (role: string, settings: { name?: string | RegExp } = {}) => {
+        if (kind === "row" && matches(settings.name, "Remove item from cart")) return loc(options.missingRemove ? "never" : "remove", index);
         if (role === "heading") return loc("heading");
         if (role === "spinbutton") return loc(matches(settings.name, "Item quantity widget") ? "cartwidget" : "quantity", index);
         if (role === "button" && settings.name === undefined) return loc("buttons");
@@ -232,6 +237,7 @@ function providerHarness(options: { existingCart?: boolean; noEmptyProof?: boole
     },
     url: () => url,
     locator: (selector: string) => {
+      if (selector === 'a[href$="/DY0007"]') return loc("cartlink");
       if (selector === "body") return loc("body");
       if (selector === '[aria-label="Account Dropdown"]') return loc("account");
       if (selector === 'a[href="/login"]') return loc("signin");
@@ -330,4 +336,22 @@ test("positive expiry closes browser before renewal signal; visible challenge ne
     assert.equal(result.reason, challenge.startsWith("Enter") ? "two_factor_required" : "verification_required");
     assert.equal(harness.events.includes("add:DY0007"), false); assert.equal(harness.events.at(-1), "closed");
   }
+});
+
+test("one-item cart test verifies the exact variant then removes it, including when Add lost its reply", async () => {
+  for (const addFailure of [false, true]) {
+    const harness = providerHarness({addFailure});
+    assert.equal(await testEmersonCart("session=test", harness.launch), "passed");
+    assert.deepEqual(harness.events.filter(event => /^(add|remove):/.test(event)), ["add:DY0007", "remove:DY0007"]);
+    assert.equal(harness.events.includes("navigate:/checkout/shipping"), false);
+    assert.equal(harness.events.at(-2), "navigate:/shop");
+  }
+});
+test("one-item cart test preserves an existing cart and reports a missing removal control", async () => {
+  const existing = providerHarness({ existingCart:true });
+  assert.equal(await testEmersonCart("session=test", existing.launch), "existing_cart");
+  assert.deepEqual(existing.events.filter(event => /^(add|remove):/.test(event)), []);
+  const uncertain = providerHarness({ missingRemove:true });
+  assert.equal(await testEmersonCart("session=test", uncertain.launch), "cleanup_unverified");
+  assert.deepEqual(uncertain.events.filter(event => /^(add|remove):/.test(event)), ["add:DY0007"]);
 });
