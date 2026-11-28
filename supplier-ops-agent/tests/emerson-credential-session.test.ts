@@ -24,6 +24,7 @@ function browserHarness(options: { beforeText?: string; afterText?: string; redi
   clearValuesOnCookieDismiss?: boolean; dialogRead?: Promise<string> } = {}) {
   const events: string[] = [];
   const dialogInspectionTimeouts: number[] = [];
+  let pageCount = 0;
   const listeners = new Map<string, (value: unknown) => void>();
   let submitted = Boolean(options.signedIn), menuOpened = false, passwordFilled = false;
   let emailValue = "", passwordValue = "", emailFills = 0, reset = false, failedAction = false;
@@ -178,7 +179,7 @@ function browserHarness(options: { beforeText?: string; afterText?: string; redi
   const browser = {
     newContext: async () => {
       if (options.contextFailure) throw options.contextFailure;
-      return { addCookies: async () => undefined, newPage: async () => page, cookies: async (urls: string[]) => {
+      return { addCookies: async () => undefined, newPage: async () => { pageCount++; return page; }, cookies: async (urls: string[]) => {
       assert.deepEqual(urls, ["https://emersonecologics.com/", "https://www.emersonecologics.com/"]);
       events.push("read-verified-session");
       return options.emptyCookies ? [] : [{ domain: ".emersonecologics.com", name: "session", value: "private-renewed-cookie" },
@@ -186,7 +187,7 @@ function browserHarness(options: { beforeText?: string; afterText?: string; redi
     } }; },
     close: async () => { events.push("browser-closed"); if (options.closeFailure) throw options.closeFailure; },
   } as unknown as Browser;
-  return { events, launch: async () => browser, page: page as unknown as Page, readinessChecks: () => readinessChecks, dialogInspectionTimeouts };
+  return { events, launch: async () => browser, pageCount: () => pageCount, page: page as unknown as Page, readinessChecks: () => readinessChecks, dialogInspectionTimeouts };
 }
 
 test("routine Emerson login uses only the observed form and returns the verified supplier-scoped session", async () => {
@@ -759,5 +760,8 @@ test("a successful reply can prove the account in the same storefront when the f
   const harness = browserHarness({ stayOnLogin: true, reply: { path: "/login" } });
   assert.equal(await signInEmersonWithCredentials(input, harness.launch), "session=private-renewed-cookie");
   assert.equal(harness.events.filter(event => event === "activate:Sign in").length, 1);
-  assert.equal(harness.events.filter(event => event.endsWith("/shop")).length, 1);
+  assert.equal(harness.pageCount(), 1, "verification must stay within the worker's memory limit");
+  assert.deepEqual(harness.events.filter(event => event.startsWith("goto:")), [
+    "goto:https://emersonecologics.com/login", "goto:about:blank", "goto:https://www.emersonecologics.com/shop",
+  ]);
 });

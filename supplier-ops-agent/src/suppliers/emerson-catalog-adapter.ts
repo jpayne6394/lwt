@@ -622,14 +622,17 @@ async function authenticateEmersonPage(input: { username: string; password: stri
       if (activeChallenge) throw new SupplierAdapterError(input.supplierId, activeChallenge, "Emerson account verification is required");
       await emersonInspectionDeadline(Promise.all(replyChecks), 2_000).catch(() => undefined);
       assertNoRefusal();
-      let verifiedPage = accountPage;
       if (!accountVerified && requiresSignIn("", accountPage.url()) && signInTraffic.responses > 0 &&
         !signInTraffic.httpErrors && !signInTraffic.networkFailures) {
         // The login document can stay open after a response. Check the normal storefront in the
         // same session, without resubmitting credentials. A public catalog never proves login.
         progress("account_observation");
-        const catalog = await context.newPage();
         const destination = new URL("/shop", accountPage.url()).href;
+        // Unload the heavy login document before loading the catalog. A second renderer can
+        // exhaust the worker's 512 MB, and a new tab also drops tab-scoped login state.
+        controls = undefined;
+        await accountPage.goto("about:blank", { waitUntil: "load", timeout: 10_000 });
+        const catalog = accountPage;
         const result = await catalog.goto(destination, { waitUntil: "domcontentloaded", timeout: 45_000 });
         assertSafeEmersonUrl(catalog.url(), input.supplierId);
         if (result && [401, 403, 429].includes(result.status())) throw new SupplierAdapterError(input.supplierId, "verification_required", "Supplier declined account readback", "challenge_required");
@@ -638,14 +641,14 @@ async function authenticateEmersonPage(input: { username: string; password: stri
         const stopAt = Date.now() + 15_000;
         do {
           assertNoRefusal();
-          if (await verifyCatalog()) { accountVerified = true; verifiedPage = catalog; break; }
+          if (await verifyCatalog()) { accountVerified = true; break; }
           if (requiresSignIn("", catalog.url()) || await catalog.locator('a[href="/login"]').filter({ hasText: /^Sign in$/i }).first().isVisible()) break;
           await new Promise(resolve => setTimeout(resolve, 250));
         } while (Date.now() < stopAt);
         console.info("[supplier-sign-in] Storefront account confirmed", accountVerified);
       }
       assertNoRefusal();
-      if (!accountVerified || !(await createEmersonAccountVerifier(verifiedPage, input.supplierId)())) {
+      if (!accountVerified || !(await verifyAccount())) {
         console.info("[supplier-sign-in] Unconfirmed form submission", signInTraffic);
         throw new SupplierAdapterError(input.supplierId, "login_failed", "Emerson did not verify the saved account", "login_confirmation_missing");
       }
@@ -655,7 +658,7 @@ async function authenticateEmersonPage(input: { username: string; password: stri
       const header = cookies.filter((cookie) => ["emersonecologics.com", "www.emersonecologics.com"].includes(cookie.domain.replace(/^\./, "").toLowerCase()))
         .map((cookie) => `${cookie.name}=${cookie.value}`).join("; ");
       if (!header) throw new SupplierAdapterError(input.supplierId, "login_failed", "Emerson did not provide an authenticated session", "renewed_session_unverified");
-      return { header, page: verifiedPage };
+      return { header, page: accountPage };
     } catch (error) {
       progress("failure_diagnostics");
       failureCategory = emersonLoginFailureCategory(error);
@@ -830,6 +833,18 @@ async function observeEmersonLoginReply(response: import("playwright").Response)
   };
   addErrors(body.errors);
   addErrors(body.error);
+  if (kind === "account") {
+    // Some account providers return HTTP 200 and communicate the outcome in these fields.
+    if (body.mfaRequired === true || body.mfa_required === true || body.two_factor_required === true) return "mfa_required";
+    if (body.captcha_required === true || body.verification_required === true) return "challenge_required";
+    const denied = body.success === false || body.ok === false || body.authenticated === false || body.status === "error";
+    for (const field of ["message", "reason", "error_description", "errorMessage"]) {
+      if (typeof body[field] === "string" && (denied || emersonLoginPageErrorCategory(body[field]) !== "none")) addErrors(body[field]);
+    }
+    console.info("[supplier-sign-in] Account reply outcome", denied ? "declined" :
+      body.success === true || body.authenticated === true ? "accepted" : "unspecified");
+    if (denied && !messages.length) return "login_confirmation_missing";
+  }
   if (isRecord(body.data)) for (const entry of Object.values(body.data)) {
     if (isRecord(entry)) { addErrors(entry.errors); addErrors(entry.userErrors); }
   }
