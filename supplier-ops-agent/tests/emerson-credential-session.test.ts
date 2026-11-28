@@ -8,7 +8,7 @@ import { SupplierAdapterError } from "../src/suppliers/types.ts";
 const input = { username: "private-account", password: "private-password", supplierId: "emerson-ecologics" };
 
 function browserHarness(options: { beforeText?: string; afterText?: string; redirect?: string;
-  challengeFrame?: boolean; checkbox?: boolean; failure?: Error; accountMarker?: boolean;
+  reply?: { path: string; body?: unknown; status?: number }; challengeFrame?: boolean; checkbox?: boolean; failure?: Error; accountMarker?: boolean;
   contextFailure?: Error; navigationFailure?: Error; loginHttpStatus?: number; emptyCookies?: boolean; closeFailure?: Error;
   currentProfile?: boolean; accountLink?: boolean; signOutLink?: boolean; signedIn?: boolean; stayOnLogin?: boolean;
   semanticLabels?: boolean; legacyFields?: boolean; emailMissing?: boolean; passwordMissing?: boolean; signInMissing?: boolean; profileText?: string;
@@ -24,6 +24,7 @@ function browserHarness(options: { beforeText?: string; afterText?: string; redi
   clearValuesOnCookieDismiss?: boolean; dialogRead?: Promise<string> } = {}) {
   const events: string[] = [];
   const dialogInspectionTimeouts: number[] = [];
+  const listeners = new Map<string, (value: unknown) => void>();
   let submitted = Boolean(options.signedIn), menuOpened = false, passwordFilled = false;
   let emailValue = "", passwordValue = "", emailFills = 0, reset = false, failedAction = false;
   let valueReadsAfterEmail = 0;
@@ -161,10 +162,17 @@ function browserHarness(options: { beforeText?: string; afterText?: string; redi
           assert.deepEqual(settings, { noWaitAfter: true, timeout: 15_000 });
           assert.equal(emailValue, input.username); assert.equal(passwordValue, input.password);
           events.push("activate:Sign in"); if (options.failure && options.failureAt === "press_sign_in") { failedAction = true; throw options.failure; }
+          if (options.reply) {
+            const url = "https://emersonecologics.com" + options.reply.path;
+            const request = { method: () => "POST", url: () => url };
+            listeners.get("request")?.(request);
+            listeners.get("response")?.({ request: () => request, url: () => url, status: () => options.reply!.status ?? 200,
+              headers: () => ({ "content-type": "application/json" }), json: async () => options.reply!.body ?? {} });
+          }
           submitted = true; url = options.stayOnLogin ? "https://www.emersonecologics.com/login" : "https://www.emersonecologics.com/shop";
         } };
     },
-    on: () => undefined,
+    on: (event: string, callback: (value: unknown) => void) => { listeners.set(event, callback); },
     $$eval: async () => [],
   };
   const browser = {
@@ -735,4 +743,21 @@ test("a declined login document cannot receive saved credentials", async () => {
   await assert.rejects(signInEmersonWithCredentials(input, harness.launch),
     (error: unknown) => error instanceof SupplierAdapterError && error.authIssue === "challenge_required");
   assert.deepEqual(harness.events, ["goto:https://emersonecologics.com/login", "browser-closed"]);
+});
+
+test("a verification refusal in a normal HTTP 200 sign-in response stops before any catalog or cart access", async () => {
+  const harness = browserHarness({ stayOnLogin: true, reply: { path: "/login", body: { errors: [{ message: "verification required: recaptcha" }] } } });
+  await assert.rejects(signInEmersonWithCredentials(input, harness.launch),
+    (error: unknown) => error instanceof SupplierAdapterError && error.authIssue === "challenge_required");
+  assert.equal(harness.events.filter(event => event === "activate:Sign in").length, 1);
+  assert.equal(harness.events.some(event => /shop|read-verified-session/.test(event)), false);
+});
+
+test("a successful reply can prove the account in the same storefront when the form stays open", async ctx => {
+  let now = Date.now();
+  ctx.mock.method(Date, "now", () => now += 700);
+  const harness = browserHarness({ stayOnLogin: true, reply: { path: "/login" } });
+  assert.equal(await signInEmersonWithCredentials(input, harness.launch), "session=private-renewed-cookie");
+  assert.equal(harness.events.filter(event => event === "activate:Sign in").length, 1);
+  assert.equal(harness.events.filter(event => event.endsWith("/shop")).length, 1);
 });

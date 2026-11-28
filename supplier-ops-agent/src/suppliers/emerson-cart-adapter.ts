@@ -32,7 +32,7 @@ export function emersonCartItemsMatch(actual: CartItem[], wanted: CartItem[]): b
 
 /** Exact search may point to a parent product; its default SKU is never accepted as the requested variant. */
 async function openExactEmersonProduct(page: Page, item: SupplierCartPrepareCommand["items"][number]): Promise<Locator> {
-  const search = new URL(`${ORIGIN}/shop`);
+  const search = new URL("/shop", page.url());
   search.searchParams.set("query", `"${item.supplierSku}"`);
   await navigate(page, search.toString());
   const links = page.locator('a[data-testid="go-to-pdp"]');
@@ -42,7 +42,7 @@ async function openExactEmersonProduct(page: Page, item: SupplierCartPrepareComm
     if (!(await visible(link))) continue;
     const href = await link.getAttribute("href");
     if (!href) continue;
-    const url = new URL(href, ORIGIN);
+    const url = new URL(href, page.url());
     assertEmersonCartNavigation(url.toString());
     if (!url.pathname.startsWith("/products/detail/")) throw new CartStop("item_not_found");
     hrefs.add(url.toString());
@@ -245,10 +245,10 @@ export async function readEmersonCartItems(page: Page): Promise<CartItem[]> {
 async function openEmersonCartBrowser(browser: Browser, cookie: string, cartOnly = false): Promise<Page> {
   const context = await browser.newContext({ serviceWorkers: "block" });
   await context.addCookies(emersonSessionCookies(cookie));
-  return openEmersonCartPage(await context.newPage(), cartOnly, context);
+  return openEmersonCartPage(await context.newPage(), cartOnly, context, ORIGIN);
 }
 
-async function openEmersonCartPage(page: Page, cartOnly: boolean, context = page.context()) {
+async function openEmersonCartPage(page: Page, cartOnly: boolean, context = page.context(), origin = new URL(page.url()).origin) {
   await context.route("**/*", async (route) => {
     const request = route.request();
     if (request.isNavigationRequest() && request.frame().parentFrame() === null) {
@@ -261,7 +261,9 @@ async function openEmersonCartPage(page: Page, cartOnly: boolean, context = page
     return route.continue();
   });
   page.setDefaultTimeout(5_000);
-  await page.goto(`${ORIGIN}/shop`, { waitUntil: "domcontentloaded", timeout: 20_000 });
+  const shop = new URL("/shop", origin).href;
+  assertEmersonCartNavigation(shop);
+  await page.goto(shop, { waitUntil: "domcontentloaded", timeout: 20_000 });
   assertEmersonCartNavigation(page.url());
   await Promise.any([
     page.locator('[aria-label="Account Dropdown"]').first().waitFor({ state: "visible", timeout: 20_000 }),
@@ -318,7 +320,7 @@ async function runEmersonCartTest(openPage: () => Promise<Page>): Promise<CartTe
       if (!attemptedAdd) throw error;
       // A lost response after Add still requires readback and cleanup. Never add twice.
     }
-    await navigate(page, `${ORIGIN}/checkout`); // Emerson's View cart document; shipping and payment are blocked.
+    await navigate(page, new URL("/checkout", page.url()).href); // Emerson's View cart document; shipping and payment are blocked.
     await page.getByRole("spinbutton", { name: "Item quantity widget", exact: true }).first().waitFor({state:"visible", timeout:15_000});
     const items = await readEmersonCartItems(page);
     if (!items.some(item => item.supplierSku === testItem.supplierSku && item.quantity === 1)) return "cleanup_unverified";
@@ -334,10 +336,10 @@ async function runEmersonCartTest(openPage: () => Promise<Page>): Promise<CartTe
     await remove.click({timeout:8_000});
     await exactRow.waitFor({state:"detached", timeout:15_000});
     stage = "final_empty";
-    await navigate(page, `${ORIGIN}/shop`);
+    await navigate(page, new URL("/shop", page.url()).href);
     await page.getByRole("button", { name: /^Cart\s*\(\d+\)$/ }).waitFor({state:"visible", timeout:20_000});
     if (await visible(page.getByRole("button", {name: /^Cart\s*\([1-9]\d*\)$/}))) {
-      await navigate(page, `${ORIGIN}/checkout`);
+      await navigate(page, new URL("/checkout", page.url()).href);
       await page.getByRole("spinbutton",{name:"Item quantity widget",exact:true}).first().waitFor({state:"visible",timeout:15_000});
       const remaining = await readEmersonCartItems(page);
       return remaining.length && remaining.every(item => item.supplierSku !== testItem.supplierSku) ? "removed_cart_changed" : "cleanup_unverified";

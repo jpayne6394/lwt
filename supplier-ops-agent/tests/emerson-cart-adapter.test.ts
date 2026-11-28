@@ -119,10 +119,10 @@ test("positive pre-mutation expiry can renew once, but challenge and unknown car
 });
 
 /** Unit-only deterministic DOM model of the observed controls; this is not live supplier evidence. */
-function providerHarness(options: { existingCart?: boolean; noEmptyProof?: boolean; wrongVariant?: boolean; shippingMismatch?: boolean;
+function providerHarness(options: { signedInOrigin?: string; existingCart?: boolean; noEmptyProof?: boolean; wrongVariant?: boolean; shippingMismatch?: boolean;
   loseShippingOnReload?: boolean; addFailure?: boolean; challenge?: string; expired?: boolean; existingAddress?: boolean; missingRemove?: boolean } = {}) {
   const events: string[] = [];
-  let url = "about:blank", popover = false, packageOpen = false, sku = "DY0001", quantity = "1", modalOpen = false;
+  let url = options.signedInOrigin ? new URL("/shop", options.signedInOrigin).href : "about:blank", popover = false, packageOpen = false, sku = "DY0001", quantity = "1", modalOpen = false;
   let billingSame = true, addressSaved = Boolean(options.existingAddress), selected = false, shippingVisits = 0;
   const cart = options.existingCart ? [{ supplierSku: "DY0007", quantity: 1 }] : [] as Array<{ supplierSku: string; quantity: number }>;
   const fields: Record<string, string> = {};
@@ -232,6 +232,7 @@ function providerHarness(options: { existingCart?: boolean; noEmptyProof?: boole
     context: () => ({ route: async () => { events.push("guarded-account-page"); } }),
     setDefaultTimeout: () => undefined,
     goto: async (next: string) => {
+      if (options.signedInOrigin) assert.equal(new URL(next).origin, options.signedInOrigin);
       url = next; popover = false;
       events.push(`navigate:${route()}`);
       if (route() === "/checkout/shipping" && ++shippingVisits > 1 && options.loseShippingOnReload) selected = false;
@@ -358,7 +359,7 @@ test("one-item cart test preserves an existing cart and reports a missing remova
 });
 
 test("the saved-login test uses the authenticated page through removal and empty readback", async () => {
-  const harness = providerHarness();
+  const harness = providerHarness({ signedInOrigin: "https://emersonecologics.com" });
   const result = await testSignedInEmersonCart(harness.page as unknown as import("playwright").Page);
   assert.equal(result, "passed");
   assert.equal(harness.events[0], "guarded-account-page");

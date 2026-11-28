@@ -576,16 +576,26 @@ async function authenticateEmersonPage(input: { username: string; password: stri
       assertAccountUrl();
       progress("press_sign_in");
       const signInTraffic = { supplierWrites: 0, responses: 0, httpErrors: 0, networkFailures: 0 };
+      const replyChecks: Promise<void>[] = [];
+      let replyIssue: SupplierAuthIssue | undefined;
       const isSupplierWrite = (request: import("playwright").Request) => request.method() === "POST"
         && ["emersonecologics.com", "www.emersonecologics.com"].includes(new URL(request.url()).hostname);
       accountPage.on("request", request => { if (isSupplierWrite(request)) signInTraffic.supplierWrites++; });
       accountPage.on("response", response => {
-        if (isSupplierWrite(response.request())) {
-          signInTraffic.responses++;
-          if (response.status() >= 400) signInTraffic.httpErrors++;
-        }
+        if (!isSupplierWrite(response.request())) return;
+        signInTraffic.responses++;
+        if (response.status() >= 400) signInTraffic.httpErrors++;
+        // Observe only error fields in ordinary replies to this one form submission.
+        // Never log request bodies, response contents, session identifiers or provider URLs.
+        const check = observeEmersonLoginReply(response).then(issue => { if (issue) replyIssue = issue; });
+        replyChecks.push(check.catch(() => undefined));
       });
       accountPage.on("requestfailed", request => { if (isSupplierWrite(request)) signInTraffic.networkFailures++; });
+      const assertNoRefusal = () => {
+        if (!replyIssue) return;
+        const kind = replyIssue === "mfa_required" ? "two_factor_required" : replyIssue === "challenge_required" ? "verification_required" : "login_failed";
+        throw new SupplierAdapterError(input.supplierId, kind, "Supplier response stopped the saved login", replyIssue);
+      };
       // A single normal activation after the privacy dialog and field state have settled.
       await signIn.click({ timeout: 15_000, noWaitAfter: true });
       phase = "login_confirmation_missing";
@@ -598,6 +608,7 @@ async function authenticateEmersonPage(input: { username: string; password: stri
         assertAccountUrl();
         const activeChallenge = await challenge();
         if (activeChallenge) throw new SupplierAdapterError(input.supplierId, activeChallenge, "Emerson account verification is required");
+        assertNoRefusal();
         const accountVisible = await verifyAccount();
         if (accountVisible) { accountVerified = true; break; }
         const text = await accountPage.locator("body").innerText({ timeout: 2_000 }).catch(() => "");
@@ -609,7 +620,32 @@ async function authenticateEmersonPage(input: { username: string; password: stri
       assertAccountUrl();
       const activeChallenge = await challenge();
       if (activeChallenge) throw new SupplierAdapterError(input.supplierId, activeChallenge, "Emerson account verification is required");
-      if (!accountVerified || !(await verifyAccount())) {
+      await emersonInspectionDeadline(Promise.all(replyChecks), 2_000).catch(() => undefined);
+      assertNoRefusal();
+      let verifiedPage = accountPage;
+      if (!accountVerified && requiresSignIn("", accountPage.url()) && signInTraffic.responses > 0 &&
+        !signInTraffic.httpErrors && !signInTraffic.networkFailures) {
+        // The login document can stay open after a response. Check the normal storefront in the
+        // same session, without resubmitting credentials. A public catalog never proves login.
+        progress("account_observation");
+        const catalog = await context.newPage();
+        const destination = new URL("/shop", accountPage.url()).href;
+        const result = await catalog.goto(destination, { waitUntil: "domcontentloaded", timeout: 45_000 });
+        assertSafeEmersonUrl(catalog.url(), input.supplierId);
+        if (result && [401, 403, 429].includes(result.status())) throw new SupplierAdapterError(input.supplierId, "verification_required", "Supplier declined account readback", "challenge_required");
+        if (result && !result.ok()) throw new SupplierAdapterError(input.supplierId, "login_failed", "Supplier catalog unavailable", "supplier_page_unavailable");
+        const verifyCatalog = createEmersonAccountVerifier(catalog, input.supplierId);
+        const stopAt = Date.now() + 15_000;
+        do {
+          assertNoRefusal();
+          if (await verifyCatalog()) { accountVerified = true; verifiedPage = catalog; break; }
+          if (requiresSignIn("", catalog.url()) || await catalog.locator('a[href="/login"]').filter({ hasText: /^Sign in$/i }).first().isVisible()) break;
+          await new Promise(resolve => setTimeout(resolve, 250));
+        } while (Date.now() < stopAt);
+        console.info("[supplier-sign-in] Storefront account confirmed", accountVerified);
+      }
+      assertNoRefusal();
+      if (!accountVerified || !(await createEmersonAccountVerifier(verifiedPage, input.supplierId)())) {
         console.info("[supplier-sign-in] Unconfirmed form submission", signInTraffic);
         throw new SupplierAdapterError(input.supplierId, "login_failed", "Emerson did not verify the saved account", "login_confirmation_missing");
       }
@@ -619,7 +655,7 @@ async function authenticateEmersonPage(input: { username: string; password: stri
       const header = cookies.filter((cookie) => ["emersonecologics.com", "www.emersonecologics.com"].includes(cookie.domain.replace(/^\./, "").toLowerCase()))
         .map((cookie) => `${cookie.name}=${cookie.value}`).join("; ");
       if (!header) throw new SupplierAdapterError(input.supplierId, "login_failed", "Emerson did not provide an authenticated session", "renewed_session_unverified");
-      return { header, page: accountPage };
+      return { header, page: verifiedPage };
     } catch (error) {
       progress("failure_diagnostics");
       failureCategory = emersonLoginFailureCategory(error);
@@ -768,6 +804,40 @@ async function readEmersonLoginFailure(page: import("playwright").Page | undefin
     passwordEnabled: await enabled(controls?.password), passwordEditable: await editable(controls?.password),
     signInEnabled: await enabled(controls?.signIn),
   };
+}
+
+async function observeEmersonLoginReply(response: import("playwright").Response): Promise<SupplierAuthIssue | undefined> {
+  const path = new URL(response.url()).pathname.toLowerCase();
+  const kind = /(?:sign[_-]?in|login|authenticat|session)/.test(path) ? "account"
+    : path.includes("graphql") ? "application" : "other";
+  const headers = response.headers();
+  const mimeType = (headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+  const json = mimeType === "application/json" || mimeType.endsWith("+json");
+  console.info("[supplier-sign-in] Form reply", { kind, status: response.status(), json });
+  if ((kind === "account" || kind === "application") && [403, 429].includes(response.status())) return "challenge_required";
+  if (!json || kind === "other" || Number(headers["content-length"]) > 65_536) return;
+  const body: unknown = await response.json();
+  if (!isRecord(body)) return;
+  // Inspect only explicit errors, never interpret arbitrary success data as a rejection.
+  const messages: string[] = [];
+  const addErrors = (value: unknown) => {
+    for (const error of (Array.isArray(value) ? value : [value]).slice(0, 8)) {
+      if (typeof error === "string") messages.push(error);
+      else if (isRecord(error)) for (const field of ["message", "code", "reason"]) {
+        if (typeof error[field] === "string") messages.push(error[field] as string);
+      }
+    }
+  };
+  addErrors(body.errors);
+  addErrors(body.error);
+  if (isRecord(body.data)) for (const entry of Object.values(body.data)) {
+    if (isRecord(entry)) { addErrors(entry.errors); addErrors(entry.userErrors); }
+  }
+  const message = messages.join(" ").replace(/[_-]/g, " ");
+  if (emersonChallengeCode(message) === "two_factor_required") return "mfa_required";
+  if (emersonChallengeCode(message) || /(?:captcha|recaptcha|bot protection|access denied|rate limit)/i.test(message)) return "challenge_required";
+  if (emersonLoginPageErrorCategory(message) === "credentials_rejected" || /invalid (?:login )?credentials|password.*incorrect/i.test(message)) return "credentials_rejected";
+  if (messages.length) return "login_confirmation_missing";
 }
 
 export function emersonLoginPageErrorCategory(text: string): "none" | "credentials_rejected" | "field_validation" | "generic_provider_error"
