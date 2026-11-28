@@ -398,7 +398,8 @@ export async function signInEmersonWithCredentials(input: {
       // These controls were observed on the supplier's actual current sign-in page.
       phase = "supplier_page_unavailable";
       progress("page_navigation");
-      await accountPage.goto("https://www.emersonecologics.com/login", { waitUntil: "domcontentloaded", timeout: 20_000 });
+      // Emerson publishes the apex host as its account sign-in origin.
+      await accountPage.goto("https://emersonecologics.com/login", { waitUntil: "domcontentloaded", timeout: 20_000 });
       assertAccountUrl();
       const initialChallenge = await challenge();
       if (initialChallenge) throw new SupplierAdapterError(input.supplierId, initialChallenge, "Emerson account verification is required");
@@ -526,14 +527,26 @@ export async function signInEmersonWithCredentials(input: {
       if (submissionChallenge) throw new SupplierAdapterError(input.supplierId, submissionChallenge, "Emerson account verification is required");
       assertAccountUrl();
       progress("press_sign_in");
-      await signIn.press("Enter", { noWaitAfter: true, timeout: 10_000 });
+      const signInTraffic = { supplierWrites: 0, responses: 0, httpErrors: 0, networkFailures: 0 };
+      const isSupplierWrite = (request: import("playwright").Request) => request.method() === "POST"
+        && ["emersonecologics.com", "www.emersonecologics.com"].includes(new URL(request.url()).hostname);
+      accountPage.on("request", request => { if (isSupplierWrite(request)) signInTraffic.supplierWrites++; });
+      accountPage.on("response", response => {
+        if (isSupplierWrite(response.request())) {
+          signInTraffic.responses++;
+          if (response.status() >= 400) signInTraffic.httpErrors++;
+        }
+      });
+      accountPage.on("requestfailed", request => { if (isSupplierWrite(request)) signInTraffic.networkFailures++; });
+      // A single normal activation after the privacy dialog and field state have settled.
+      await signIn.click({ timeout: 15_000, noWaitAfter: true });
       phase = "login_confirmation_missing";
       progress("account_confirmation");
       const verifyAccount = createEmersonAccountVerifier(accountPage, input.supplierId);
       let accountVerified = false;
       // Bounded observation only. Never retry the credential submission.
-      const observationDeadline = Date.now() + 15_000;
-      for (let observation = 0; observation < 60 && Date.now() < observationDeadline; observation += 1) {
+      const observationDeadline = Date.now() + 35_000;
+      for (let observation = 0; observation < 140 && Date.now() < observationDeadline; observation += 1) {
         assertAccountUrl();
         const activeChallenge = await challenge();
         if (activeChallenge) throw new SupplierAdapterError(input.supplierId, activeChallenge, "Emerson account verification is required");
@@ -549,6 +562,7 @@ export async function signInEmersonWithCredentials(input: {
       const activeChallenge = await challenge();
       if (activeChallenge) throw new SupplierAdapterError(input.supplierId, activeChallenge, "Emerson account verification is required");
       if (!accountVerified || !(await verifyAccount())) {
+        console.info("[supplier-sign-in] Unconfirmed form submission", signInTraffic);
         throw new SupplierAdapterError(input.supplierId, "login_failed", "Emerson did not verify the saved account", "login_confirmation_missing");
       }
       phase = "renewed_session_unverified";

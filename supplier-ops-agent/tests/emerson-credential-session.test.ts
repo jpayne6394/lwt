@@ -154,14 +154,14 @@ function browserHarness(options: { beforeText?: string; afterText?: string; redi
           if (options.signInMissing) throw new Error("sign-in button missing");
           if (options.dialogAfterFormReady) { events.push("form-ready"); separateDialogOpen = true; }
         },
-        click: async () => { assert.fail("pointer submission must not be attempted"); },
-        press: async (key: string, settings: unknown) => {
-          assert.equal(key, "Enter"); assert.deepEqual(settings, { noWaitAfter: true, timeout: 10_000 });
+        click: async (settings: unknown) => {
+          assert.deepEqual(settings, { noWaitAfter: true, timeout: 15_000 });
           assert.equal(emailValue, input.username); assert.equal(passwordValue, input.password);
-          events.push("press:Enter:Sign in"); if (options.failure && options.failureAt === "press_sign_in") { failedAction = true; throw options.failure; }
+          events.push("activate:Sign in"); if (options.failure && options.failureAt === "press_sign_in") { failedAction = true; throw options.failure; }
           submitted = true; url = options.stayOnLogin ? "https://www.emersonecologics.com/login" : "https://www.emersonecologics.com/shop";
         } };
     },
+    on: () => undefined,
     $$eval: async () => [],
   };
   const browser = {
@@ -181,23 +181,23 @@ function browserHarness(options: { beforeText?: string; afterText?: string; redi
 test("routine Emerson login uses only the observed form and returns the verified supplier-scoped session", async () => {
   const harness = browserHarness();
   assert.equal(await signInEmersonWithCredentials(input, harness.launch), "session=private-renewed-cookie");
-  assert.deepEqual(harness.events, ["goto:https://www.emersonecologics.com/login", "fill:#email", "fill:#password",
-    "press:Enter:Sign in", "read-verified-session", "browser-closed"]);
+  assert.deepEqual(harness.events, ["goto:https://emersonecologics.com/login", "fill:#email", "fill:#password",
+    "activate:Sign in", "read-verified-session", "browser-closed"]);
   assert.doesNotMatch(JSON.stringify(harness.events), /private|cart|checkout|payment|order/);
 });
 
 test("semantic Email*/Password* labels work when the legacy field IDs are absent", async () => {
   const harness = browserHarness({ semanticLabels: true, legacyFields: false });
   assert.equal(await signInEmersonWithCredentials(input, harness.launch), "session=private-renewed-cookie");
-  assert.deepEqual(harness.events, ["goto:https://www.emersonecologics.com/login", "fill:label:Email", "fill:label:Password",
-    "press:Enter:Sign in", "read-verified-session", "browser-closed"]);
+  assert.deepEqual(harness.events, ["goto:https://emersonecologics.com/login", "fill:label:Email", "fill:label:Password",
+    "activate:Sign in", "read-verified-session", "browser-closed"]);
 });
 
 test("a form replaced after email entry is reacquired by its visible semantic fields before password entry", async () => {
   const harness = browserHarness({ replaceAfterEmail: true });
   assert.equal(await signInEmersonWithCredentials(input, harness.launch), "session=private-renewed-cookie");
-  assert.deepEqual(harness.events, ["goto:https://www.emersonecologics.com/login", "fill:#email", "fill:label:Password",
-    "press:Enter:Sign in", "read-verified-session", "browser-closed"]);
+  assert.deepEqual(harness.events, ["goto:https://emersonecologics.com/login", "fill:#email", "fill:label:Password",
+    "activate:Sign in", "read-verified-session", "browser-closed"]);
 });
 
 test("one proven pre-submit empty-field reset is normally refilled, verified, and submitted exactly once", async () => {
@@ -206,7 +206,7 @@ test("one proven pre-submit empty-field reset is normally refilled, verified, an
     assert.equal(await signInEmersonWithCredentials(input, harness.launch), "session=private-renewed-cookie");
     assert.equal(harness.events.filter(event => event === "fill:#email").length, 2);
     assert.equal(harness.events.filter(event => event === "fill:#password").length, options.resetAfterPassword ? 2 : 1);
-    assert.equal(harness.events.filter(event => event === "press:Enter:Sign in").length, 1);
+    assert.equal(harness.events.filter(event => event === "activate:Sign in").length, 1);
   }
 });
 
@@ -216,7 +216,7 @@ test("a second reset or different nonempty email stops without another refill or
     const harness = browserHarness(options);
     await assert.rejects(signInEmersonWithCredentials(input, harness.launch), SupplierAdapterError);
     assert.equal(harness.events.filter(event => event === "fill:#email").length, options.resetEmailFills ? 2 : 1);
-    assert.equal(harness.events.some(event => event.startsWith("press:") || event === "fill:#password"), false);
+    assert.equal(harness.events.some(event => event.startsWith("activate:") || event === "fill:#password"), false);
   }
 });
 
@@ -224,14 +224,14 @@ test("a challenge appearing after a reset blocks recovery before any credential 
   context.mock.method(console, "warn", () => undefined);
   const harness = browserHarness({ resetEmailFills: 1, challengeAfterReset: "Enter verification code" });
   await assert.rejects(signInEmersonWithCredentials(input, harness.launch), (error: unknown) => error instanceof SupplierAdapterError && error.kind === "two_factor_required");
-  assert.deepEqual(harness.events, ["goto:https://www.emersonecologics.com/login", "fill:#email", "browser-closed"]);
+  assert.deepEqual(harness.events, ["goto:https://emersonecologics.com/login", "fill:#email", "browser-closed"]);
 });
 
 test("a transient field-read timeout is observed again without refilling or submitting twice", async () => {
   const harness = browserHarness({ readFailuresAfterEmail: 2 });
   assert.equal(await signInEmersonWithCredentials(input, harness.launch), "session=private-renewed-cookie");
   assert.equal(harness.events.filter(event => event.startsWith("fill:")).length, 2);
-  assert.equal(harness.events.filter(event => event === "press:Enter:Sign in").length, 1);
+  assert.equal(harness.events.filter(event => event === "activate:Sign in").length, 1);
 });
 
 test("measured slow initial readiness shares one 45-second preparation budget and still submits once", async context => {
@@ -245,7 +245,7 @@ test("measured slow initial readiness shares one 45-second preparation budget an
     for (let tick = 0; tick < 20 && !settled; tick++) { await new Promise(resolve => setImmediate(resolve)); context.mock.timers.tick(250); }
     assert.equal(await pending, "session=private-renewed-cookie");
     assert.equal(harness.events.filter(event => event.startsWith("fill:")).length, 2);
-    assert.equal(harness.events.filter(event => event === "press:Enter:Sign in").length, 1);
+    assert.equal(harness.events.filter(event => event === "activate:Sign in").length, 1);
   }
 });
 
@@ -258,7 +258,7 @@ test("expired initial readiness stops before any fill stage, credential entry, o
   const harness = browserHarness({ initialReadinessDelayMs: 45_000, readinessDelayStarted: started });
   const pending = assert.rejects(signInEmersonWithCredentials(input, harness.launch), SupplierAdapterError);
   await ready; context.mock.timers.tick(45_000); await pending;
-  assert.equal(harness.events.some(event => /^(?:fill:|press:)/.test(event)), false);
+  assert.equal(harness.events.some(event => /^(?:fill:|activate:)/.test(event)), false);
   assert.equal(stages.some(stage => stage === "fill_email" || stage === "fill_password" || stage === "press_sign_in"), false);
 });
 
@@ -268,7 +268,7 @@ test("a challenge or unapproved redirect during final readback blocks the sole s
     const harness = browserHarness(options);
     await assert.rejects(signInEmersonWithCredentials(input, harness.launch), SupplierAdapterError);
     assert.equal(harness.events.filter(event => event.startsWith("fill:")).length, 2);
-    assert.equal(harness.events.some(event => event.startsWith("press:")), false);
+    assert.equal(harness.events.some(event => event.startsWith("activate:")), false);
   }
 });
 
@@ -279,7 +279,7 @@ test("unreadable or uneditable fields remain unknown and never trigger a refill 
     for (let tick = 0; tick < 200; tick++) { await new Promise(resolve => setImmediate(resolve)); context.mock.timers.tick(250); }
     await pending;
     assert.equal(harness.events.filter(event => event === "fill:#email").length, options.fieldsUneditable ? 0 : 1);
-    assert.equal(harness.events.some(event => event.startsWith("press:") || event === "fill:#password"), false);
+    assert.equal(harness.events.some(event => event.startsWith("activate:") || event === "fill:#password"), false);
   }
 });
 
@@ -293,7 +293,7 @@ test("one recognized necessary-only cookie choice precedes either credential fil
     const choice = harness.events.indexOf("click:necessary-cookie-choice");
     assert(choice > harness.events.indexOf("form-ready") && choice < harness.events.indexOf("fill:#email"));
     assert.equal(harness.events.filter(event => event === "click:necessary-cookie-choice").length, 1);
-    assert.equal(harness.events.filter(event => event === "press:Enter:Sign in").length, 1);
+    assert.equal(harness.events.filter(event => event === "activate:Sign in").length, 1);
   }
   const dialogLogs = logs.filter(args => args[0] === "[supplier-auth-dialog]").map(args => JSON.parse(args[1] as string));
   assert.equal(dialogLogs.length, 5);
@@ -312,8 +312,8 @@ test("the observed late privacy popup uses exact Reject once before email/passwo
       separateDialogButtons: ["Preference Center, Opens the preference center dialog", "Reject", "Accept All"], ...timing });
     assert.equal(await signInEmersonWithCredentials(input, harness.launch), "session=private-renewed-cookie");
     assert.equal(harness.events.filter(event => event === "click:necessary-cookie-choice").length, 1);
-    assert.equal(harness.events.filter(event => event === "press:Enter:Sign in").length, 1);
-    assert(harness.events.indexOf("click:necessary-cookie-choice") < harness.events.indexOf("press:Enter:Sign in"));
+    assert.equal(harness.events.filter(event => event === "activate:Sign in").length, 1);
+    assert(harness.events.indexOf("click:necessary-cookie-choice") < harness.events.indexOf("activate:Sign in"));
     if (timing.dialogAfterEditableChecks) assert(harness.events.indexOf("click:necessary-cookie-choice") < harness.events.indexOf("fill:#email"));
     if (timing.dialogAfterEmail) assert(harness.events.indexOf("click:necessary-cookie-choice") < harness.events.indexOf("fill:#password"));
   }
@@ -326,7 +326,7 @@ test("a positively blocking late cookie popup is rejected without waiting out ed
   assert.equal(await signInEmersonWithCredentials(input, harness.launch), "session=private-renewed-cookie");
   assert.equal(harness.events.filter(event => event === "click:necessary-cookie-choice").length, 1);
   assert.equal(harness.events.filter(event => event === "fill:#email").length, 2);
-  assert.equal(harness.events.filter(event => event === "press:Enter:Sign in").length, 1);
+  assert.equal(harness.events.filter(event => event === "activate:Sign in").length, 1);
 });
 
 test("unknown, challenge and explicit legal dialogs never get dismissed or receive credentials", async (context) => {
@@ -335,26 +335,26 @@ test("unknown, challenge and explicit legal dialogs never get dismissed or recei
     "Cookies: I agree to the terms of service", "You must accept our reseller agreement"]) {
     const harness = browserHarness({ separateDialogText: text, separateDialogButtons: ["Reject all"] });
     await assert.rejects(signInEmersonWithCredentials(input, harness.launch), SupplierAdapterError);
-    assert.equal(harness.events.some(event => /^(?:click:|fill:|press:)/.test(event)), false);
+    assert.equal(harness.events.some(event => /^(?:click:|fill:|activate:)/.test(event)), false);
     assert.equal(harness.events.at(-1), "browser-closed");
   }
   const unsupportedChoice = browserHarness({ separateDialogText: "We use cookies", separateDialogButtons: ["Accept all"] });
   await assert.rejects(signInEmersonWithCredentials(input, unsupportedChoice.launch), SupplierAdapterError);
-  assert.equal(unsupportedChoice.events.some(event => /^(?:click:|fill:|press:)/.test(event)), false);
+  assert.equal(unsupportedChoice.events.some(event => /^(?:click:|fill:|activate:)/.test(event)), false);
 });
 
 test("the observed email/password login-form dialog is not mistaken for a separate overlay", async () => {
   const harness = browserHarness({ visibleDialog: true });
   assert.equal(await signInEmersonWithCredentials(input, harness.launch), "session=private-renewed-cookie");
   assert.equal(harness.events.includes("click:necessary-cookie-choice"), false);
-  assert.equal(harness.events.filter(event => event === "press:Enter:Sign in").length, 1);
+  assert.equal(harness.events.filter(event => event === "activate:Sign in").length, 1);
 });
 
 test("ordinary login and diagnostics require no main-world evaluate callback", async () => {
   const harness = browserHarness();
   assert.equal(await signInEmersonWithCredentials(input, harness.launch), "session=private-renewed-cookie");
   assert.deepEqual(harness.dialogInspectionTimeouts, []);
-  assert.equal(harness.events.filter(event => event === "press:Enter:Sign in").length, 1);
+  assert.equal(harness.events.filter(event => event === "activate:Sign in").length, 1);
   assert.equal(harness.events.filter(event => event.startsWith("fill:")).length, 2);
 });
 
@@ -372,11 +372,11 @@ test("an unresolved dialog inspection fails bounded as unknown, and a late resul
   for (let tick = 0; tick < 60 && !settled; tick++) { await new Promise(resolve => setImmediate(resolve)); context.mock.timers.tick(250); }
   assert(settled, "inspection plus failure diagnostics must finish within their actual read deadlines"); await pending;
   assert.equal(harness.events.at(-1), "browser-closed");
-  assert.equal(harness.events.some(event => /^(?:fill:|click:|press:)/.test(event)), false);
+  assert.equal(harness.events.some(event => /^(?:fill:|click:|activate:)/.test(event)), false);
   release("Why do we use cookies? private-untrusted-dialog-content");
   await new Promise(resolve => setImmediate(resolve)); context.mock.timers.tick(10_000);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(harness.events.some(event => /^(?:fill:|click:|press:)/.test(event)), false);
+  assert.equal(harness.events.some(event => /^(?:fill:|click:|activate:)/.test(event)), false);
   assert.doesNotMatch(JSON.stringify(logs), /private-untrusted-dialog-content|private-account|private-password/);
 });
 
@@ -385,14 +385,14 @@ test("a disabled sign-in button cannot receive Enter even when visible and both 
   const harness = browserHarness({ signInEnabled: false });
   await assert.rejects(signInEmersonWithCredentials(input, harness.launch),
     (error: unknown) => error instanceof SupplierAdapterError && error.authIssue === "login_form_unavailable");
-  assert.deepEqual(harness.events, ["goto:https://www.emersonecologics.com/login", "fill:#email", "fill:#password", "browser-closed"]);
+  assert.deepEqual(harness.events, ["goto:https://emersonecologics.com/login", "fill:#email", "fill:#password", "browser-closed"]);
 });
 
 test("brief post-fill validation disablement waits for positive readiness and submits Enter exactly once", async () => {
   const harness = browserHarness({ signInEnabledAfter: 3 });
   assert.equal(await signInEmersonWithCredentials(input, harness.launch), "session=private-renewed-cookie");
   assert.equal(harness.readinessChecks(), 3);
-  assert.equal(harness.events.filter(event => event === "press:Enter:Sign in").length, 1);
+  assert.equal(harness.events.filter(event => event === "activate:Sign in").length, 1);
   assert.equal(harness.events.filter(event => event.startsWith("fill:")).length, 2);
 });
 
@@ -400,7 +400,7 @@ test("a transient readiness lookup timeout is observed again without refilling o
   const harness = browserHarness({ signInReadinessTimeouts: 1 });
   assert.equal(await signInEmersonWithCredentials(input, harness.launch), "session=private-renewed-cookie");
   assert.equal(harness.readinessChecks(), 2);
-  assert.equal(harness.events.filter(event => event === "press:Enter:Sign in").length, 1);
+  assert.equal(harness.events.filter(event => event === "activate:Sign in").length, 1);
   assert.equal(harness.events.filter(event => event.startsWith("fill:")).length, 2);
 });
 
@@ -409,7 +409,7 @@ test("a challenge appearing during form entry stops before the single initial ke
   const harness = browserHarness({ beforeSubmitChallenge: "Verify you are human" });
   await assert.rejects(signInEmersonWithCredentials(input, harness.launch),
     (error: unknown) => error instanceof SupplierAdapterError && error.kind === "verification_required");
-  assert.deepEqual(harness.events, ["goto:https://www.emersonecologics.com/login", "fill:#email", "fill:#password", "browser-closed"]);
+  assert.deepEqual(harness.events, ["goto:https://emersonecologics.com/login", "fill:#email", "fill:#password", "browser-closed"]);
 });
 
 test("both fields and the observed sign-in button must be ready before any credential is filled", async (context) => {
@@ -418,7 +418,7 @@ test("both fields and the observed sign-in button must be ready before any crede
     const harness = browserHarness({ semanticLabels: true, ...missing });
     await assert.rejects(signInEmersonWithCredentials(input, harness.launch),
       (error: unknown) => error instanceof SupplierAdapterError && error.authIssue === "login_form_unavailable");
-    assert.deepEqual(harness.events, ["goto:https://www.emersonecologics.com/login", "browser-closed"]);
+    assert.deepEqual(harness.events, ["goto:https://emersonecologics.com/login", "browser-closed"]);
   }
 });
 
@@ -512,7 +512,7 @@ test("original action failures retain exact controlled operation and category be
     assert.equal(data.emailEnabled, true); assert.equal(data.emailEditable, true);
     assert.equal(data.passwordEnabled, true); assert.equal(data.passwordEditable, true); assert.equal(data.signInEnabled, true);
     assert.doesNotMatch(JSON.stringify(logs), /private|https:|locator\.fill|intercepts pointer/);
-    assert.equal(harness.events.filter((event) => event === "press:Enter:Sign in").length, failureAt === "press_sign_in" ? 1 : 0);
+    assert.equal(harness.events.filter((event) => event === "activate:Sign in").length, failureAt === "press_sign_in" ? 1 : 0);
   }
 });
 
@@ -533,8 +533,8 @@ test("failed action diagnostics report enabled/editable state without reading cr
 test("current Emerson profile menu proves the renewed account using both exact account and sign-out links", async () => {
   const harness = browserHarness({ currentProfile: true });
   assert.equal(await signInEmersonWithCredentials(input, harness.launch), "session=private-renewed-cookie");
-  assert.deepEqual(harness.events, ["goto:https://www.emersonecologics.com/login", "fill:#email", "fill:#password",
-    "press:Enter:Sign in", "click:profile-menu", "read-verified-session", "browser-closed"]);
+  assert.deepEqual(harness.events, ["goto:https://emersonecologics.com/login", "fill:#email", "fill:#password",
+    "activate:Sign in", "click:profile-menu", "read-verified-session", "browser-closed"]);
 });
 
 test("reusable-session reader uses the same current profile-menu account proof", async () => {
@@ -565,9 +565,9 @@ test("the observed undefined profile placeholder fails closed even when generic 
 test("login pages cannot verify through stale header markers and no logout/account/order link is followed", async () => {
   for (const currentProfile of [true, false]) {
     const harness = browserHarness({ currentProfile, signedIn: true, redirect: "https://www.emersonecologics.com/login" });
-    await harness.page.goto("https://www.emersonecologics.com/login");
+    await harness.page.goto("https://emersonecologics.com/login");
     assert.equal(await createEmersonAccountVerifier(harness.page, input.supplierId)(), false);
-    assert.deepEqual(harness.events, ["goto:https://www.emersonecologics.com/login"]);
+    assert.deepEqual(harness.events, ["goto:https://emersonecologics.com/login"]);
   }
 });
 
@@ -587,7 +587,7 @@ test("visible supplier CAPTCHA task or checkbox stops before credentials or clic
     const harness = browserHarness(options);
     await assert.rejects(signInEmersonWithCredentials(input, harness.launch),
       (error: unknown) => error instanceof SupplierAdapterError && error.kind === "verification_required");
-    assert.deepEqual(harness.events, ["goto:https://www.emersonecologics.com/login", "browser-closed"]);
+    assert.deepEqual(harness.events, ["goto:https://emersonecologics.com/login", "browser-closed"]);
   }
 });
 
@@ -595,7 +595,7 @@ test("supplier MFA after normal sign-in is handed off without reading a session 
   const harness = browserHarness({ afterText: "Enter verification code", accountMarker: false });
   await assert.rejects(signInEmersonWithCredentials(input, harness.launch),
     (error: unknown) => error instanceof SupplierAdapterError && error.kind === "two_factor_required");
-  assert.equal(harness.events.filter((event) => event === "press:Enter:Sign in").length, 1);
+  assert.equal(harness.events.filter((event) => event === "activate:Sign in").length, 1);
   assert.equal(harness.events.includes("read-verified-session"), false);
   assert.equal(harness.events.at(-1), "browser-closed");
 });
@@ -646,11 +646,11 @@ test("launch, browser context, navigation and session failures have distinct saf
 test("a missing post-login account marker does not falsely claim credentials were rejected", async (context) => {
   const harness = browserHarness({ afterText: "Welcome", accountMarker: false });
   let reads = 0;
-  context.mock.method(Date, "now", () => !harness.events.includes("press:Enter:Sign in") ? 0 : reads++ === 0 ? 0 : 20_000);
+  context.mock.method(Date, "now", () => !harness.events.includes("activate:Sign in") ? 0 : reads++ === 0 ? 0 : 20_000);
   await assert.rejects(signInEmersonWithCredentials(input, harness.launch), (error: unknown) => {
     assert(error instanceof SupplierAdapterError); assert.equal(error.authIssue, "login_confirmation_missing"); return true;
   });
-  assert.equal(harness.events.filter((event) => event === "press:Enter:Sign in").length, 1);
+  assert.equal(harness.events.filter((event) => event === "activate:Sign in").length, 1);
   assert.equal(harness.events.includes("read-verified-session"), false);
 });
 
@@ -658,7 +658,7 @@ test("redirected login never types credentials into an unapproved host or purcha
   for (const redirect of ["https://attacker.invalid/login", "https://www.emersonecologics.com/checkout", "https://www.emersonecologics.com/cart"]) {
     const harness = browserHarness({ redirect });
     await assert.rejects(signInEmersonWithCredentials(input, harness.launch), SupplierAdapterError);
-    assert.deepEqual(harness.events, ["goto:https://www.emersonecologics.com/login", "browser-closed"]);
+    assert.deepEqual(harness.events, ["goto:https://emersonecologics.com/login", "browser-closed"]);
   }
 });
 
