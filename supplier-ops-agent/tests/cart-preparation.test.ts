@@ -65,6 +65,31 @@ test("adapter failure produces only an unknown receipt, never provider text or a
   });
 });
 
+test("an account inspection holds its own session and never calls or clears an uncertain cart test", async () => {
+  let cartCalls = 0, inspections = 0;
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const observed = {notice:"access_denied" as const, open:true, expiresAt:new Date().toISOString(), observedAt:new Date().toISOString()};
+  await withServer({testEmersonCart: async () => { cartCalls++; return "cleanup_unverified"; },
+    inspectEmersonAccount: async publish => { inspections++; publish(observed); await pending; publish({...observed,open:false}); return "challenge_required"; }},
+    async base => {
+      const send = async (action: string, id = command.commandId) => (await fetch(base + "/api/suppliers/emerson-cart-test", {
+        method:"POST", headers:{authorization:"Bearer " + token,"content-type":"application/json"}, body:JSON.stringify({id, action}) })).json();
+      assert.equal((await send("start")).status, "running");
+      assert.equal((await send("status")).status, "cleanup_unverified");
+      assert.equal((await send("inspect_status")).status, "unrecorded");
+      assert.equal((await send("inspect")).status, "running");
+      assert.deepEqual((await send("inspect_status")).observation, observed);
+      assert.equal((await send("inspect")).status, "running");
+      assert.equal((await send("status")).observation, undefined);
+      finish();
+      assert.equal((await send("inspect_status")).status, "challenge_required");
+      assert.equal((await send("inspect_status")).observation.open, false);
+      assert.equal((await send("start", "acecabba-0000-4000-a000-000000000001")).status, "busy");
+      assert.equal(cartCalls, 1); assert.equal(inspections, 1);
+    });
+});
+
 test("test-cart status is read-only, requires build access and never replays an existing test", async () => {
   let calls = 0;
   await withServer({testEmersonCart: async () => { calls++; return "passed"; }}, async base => {

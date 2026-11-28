@@ -132,9 +132,18 @@ export async function createRuntime() {
       const adapter = adapters.find(candidate => candidate.supplier.id === command.supplierKey);
       return adapter?.prepareCart ? adapter.prepareCart(command) : null;
     },
-    testEmersonCart: async (capture) => {
+    testEmersonCart: async (capture, observe) => {
       const adapter = adapters.find(candidate => candidate.supplier.id === "emerson-ecologics");
-      return adapter?.testCart ? adapter.testCart(capture) : "unavailable";
+      return adapter?.testCart ? adapter.testCart(capture, observe) : "unavailable";
+    },
+    inspectEmersonAccount: async observe => {
+      const adapter = adapters.find(candidate => candidate.supplier.id === "emerson-ecologics");
+      if (!adapter?.verifyAuthentication) return "unavailable";
+      const check = await adapter.verifyAuthentication(observe);
+      if (check.status === "connected") return "account_verified";
+      if (check.status === "two_factor_required") return "mfa_required";
+      if (check.status === "verification_required") return "challenge_required";
+      return check.authIssue === "credentials_rejected" ? "credentials_rejected" : "auth_required";
     },
     sourceRevision: config.sourceRevision,
     checkSupplierAuthentication,
