@@ -14,6 +14,8 @@ import { ShopifySyncClient } from "./shopify/shopify-sync-client.ts";
 import { MemoryRepository } from "./storage/memory-repository.ts";
 import { PostgresRepository } from "./storage/postgres-repository.ts";
 import type { SupplierOpsRepository } from "./storage/repository.ts";
+import { findCatalogItems } from "./suppliers/catalog-finder.ts";
+import { PublicCatalogSupplierAdapter } from "./suppliers/public-catalog-adapter.ts";
 import { createAdaptersFromEnv } from "./suppliers/factory.ts";
 import { describeSupplierAuthConfiguration } from "./suppliers/auth-diagnostics.ts";
 import { createSupplierRegistry } from "./suppliers/registry.ts";
@@ -120,6 +122,11 @@ export async function createRuntime() {
     runNow,
     checkConnections,
     lookupSupplierProduct,
+    searchCatalog: async (key, query, path) => {
+      const adapter = adapters.find(candidate => candidate.supplier.id === key);
+      if (!(adapter instanceof PublicCatalogSupplierAdapter)) return null;
+      return findCatalogItems(await adapter.fetchProducts({dryRun:true}), query, path);
+    },
     shopifyApiKey: config.shopifyApiKey,
     memoryService,
     intelligenceService,

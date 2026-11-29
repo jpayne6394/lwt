@@ -35,6 +35,7 @@ export type ServerContext = {
   runNow: (dryRun: boolean) => Promise<void>;
   checkConnections?: () => Promise<SupplierConnectionCheck[]>;
   lookupSupplierProduct?: (input: { supplierKey: string; supplierSku: string; productPath?: string }) => Promise<SupplierProduct | null>;
+  searchCatalog?: (supplierKey: string, query: string, path?: string) => Promise<{total:number;products:unknown[]} | null>;
   shopifyApiKey?: string;
   memoryService?: AgentMemoryService;
   intelligenceService?: IntelligenceService;
@@ -173,6 +174,21 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
     return;
   }
 
+  if (request.method === "POST" && url.pathname === "/api/suppliers/catalog-search") {
+    response.setHeader("Cache-Control","no-store");
+    if (supplierLookupAuthorization(request, context) !== "authorized") { sendJson(response,401,{ok:false}); return; }
+    try {
+      const {supplierKey, query, path} = await readJsonBody(request,4096) as {supplierKey:string;query:string;path?:string};
+      if (!context.suppliers.some(s => s.id === supplierKey) || typeof query !== "string" || query.length > 400 ||
+          (path !== undefined && (typeof path !== "string" || !path.startsWith("/") || path.length > 1400)) || (!query.trim() && !path)) {
+        sendJson(response,400,{ok:false}); return;
+      }
+      const found = await context.searchCatalog?.(supplierKey,query,path);
+      sendJson(response,200,found ? {ok:true,...found} : {ok:true,requiresCode:true});
+    } catch { sendJson(response,503,{ok:false}); }
+    return;
+  }
+
   if (request.method === "POST" && url.pathname === "/api/suppliers/inventory-review") {
     response.setHeader("Cache-Control","no-store");
     if (supplierLookupAuthorization(request,context)!=="authorized") { sendJson(response,401,{ok:false}); return; }
@@ -183,7 +199,7 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
       const candidates=changes.flatMap(change=>{
         if (change.type!=="draft_product"||change.supplierProduct.supplierId!==supplierKey) return [];
         const p=change.supplierProduct;
-        return p.sku && p.title ? [{sku:p.sku,title:p.title,at:p.capturedAt,url:p.productUrl}] : [];
+        return p.sku && p.title ? [{sku:p.sku,title:p.title,at:p.capturedAt,url:p.productUrl,imageUrl:p.imageUrls?.[0]}] : [];
       });
       const known=mappings.filter(m=>m.supplierId===supplierKey && m.supplierSku).slice(0,200)
         .map(m=>({sku:m.supplierSku,variant:m.shopifyVariantId}));
@@ -421,6 +437,7 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
           supplierSku: product.sku,
           title: product.title,
           brand: product.brand,
+          imageUrl: product.imageUrls?.[0],
           availability: product.stockStatus,
           quantity: product.quantity,
           cost: product.cost,
