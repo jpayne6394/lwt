@@ -51,14 +51,29 @@ export async function applyVerifiedInventory(packet:Packet, graphql:Graph) {
   return {ok:true};
 }
 
+function workerShopify() {
+  const configured=process.env.SHOPIFY_STORE_DOMAIN ?? process.env.SHOPIFY_SHOP ?? "";
+  const shop=configured.toLowerCase().replace(/^https:\/\//,"").replace(/\/$/,"");
+  const accessToken=process.env.SHOPIFY_ADMIN_ACCESS_TOKEN ?? process.env.SHOPIFY_ACCESS_TOKEN;
+  return shop===store && accessToken ? new ShopifyAdminGraphqlClient({shop,accessToken,apiVersion:"2026-01"}) : null;
+}
+export async function inventoryWriterStatus() {
+  const client=workerShopify();
+  if (!client) return {ok:false,reason:"writer_not_configured"};
+  try {
+    const result=await client.graphql("query InventoryAccess { shop { myshopifyDomain } currentAppInstallation { accessScopes { handle } } }",{}) as
+      {data:{shop:{myshopifyDomain:string};currentAppInstallation:{accessScopes:{handle:string}[]}}};
+    const scopes=new Set(result.data.currentAppInstallation.accessScopes.map(s=>s.handle));
+    if (result.data.shop.myshopifyDomain!==store) return {ok:false,reason:"store_changed"};
+    return {ok:true,canUpdateStock:scopes.has("write_inventory"),canUpdateSale:scopes.has("write_products")};
+  } catch { return {ok:false,reason:"writer_login_unavailable"}; }
+}
 export async function redeemInventoryAudit(ticket: Ticket) {
   if (!ticket || !/^[0-9a-f-]{36}$/.test(ticket.id) || !/^[0-9a-f]{64}$/.test(ticket.secret)) return {ok:false,reason:"invalid_ticket"};
   const grant = await fetch(claimUrl,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(ticket),redirect:"error",signal:AbortSignal.timeout(12_000)});
   if (!grant.ok) return {ok:false,reason:"invalid_ticket"};
   const packet=await grant.json() as Packet;
-  const shop=process.env.SHOPIFY_STORE_DOMAIN ?? process.env.SHOPIFY_SHOP, accessToken=process.env.SHOPIFY_ADMIN_ACCESS_TOKEN ?? process.env.SHOPIFY_ACCESS_TOKEN;
-  if (shop!==store || !accessToken) return {ok:false,reason:"writer_not_configured"};
-  // This operation is validated against 2026-01, including Shopify's quantity comparison.
-  const client=new ShopifyAdminGraphqlClient({shop,accessToken,apiVersion:"2026-01"});
+  const client=workerShopify();
+  if (!client) return {ok:false,reason:"writer_not_configured"};
   return applyVerifiedInventory(packet,(query,vars)=>client.graphql(query,vars));
 }

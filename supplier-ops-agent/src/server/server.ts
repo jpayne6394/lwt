@@ -3,7 +3,7 @@ import { validEmersonCartTestTicket } from "./emerson-cart-ticket.ts";
 import { createEmersonPreparationHandoff } from "./emerson-preparation-handoff.ts";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { URL } from "node:url";
-import { redeemInventoryAudit } from "../shopify/synapse-inventory-apply.ts";
+import { redeemInventoryAudit, inventoryWriterStatus } from "../shopify/synapse-inventory-apply.ts";
 
 import type { AlertService } from "../alerts/alert-service.ts";
 import { buildIntelligenceExport, type IntelligenceExportFormat, type IntelligenceExportKind } from "../agents/intelligenceExportService.ts";
@@ -173,6 +173,12 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
     return;
   }
 
+  if (request.method === "POST" && url.pathname === "/api/suppliers/inventory-access") {
+    response.setHeader("Cache-Control","no-store");
+    if (supplierLookupAuthorization(request,context)!=="authorized") { sendJson(response,401,{ok:false}); return; }
+    sendJson(response,200,await inventoryWriterStatus());
+    return;
+  }
   if (request.method === "POST" && url.pathname === "/api/suppliers/inventory-apply") {
     response.setHeader("Cache-Control", "no-store");
     if (supplierLookupAuthorization(request,context) !== "authorized") { sendJson(response,401,{ok:false}); return; }
