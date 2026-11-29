@@ -147,7 +147,10 @@ export function recordsFromSquarespace(body: unknown, sourceUrl: string, supplie
     if (!isRecord(item) || !Array.isArray(item.variants)) return [];
     const title = cleanString(item.title);
     const fullUrl = cleanString(item.fullUrl);
-    const image = cleanString(item.assetUrl);
+    // The gallery holds the current package photo. The collection thumbnail can point to a retired asset.
+    const gallery = Array.isArray(item.items) ? item.items : [];
+    const firstPhoto = gallery.find(photo => isRecord(photo) && cleanString(photo.contentType).startsWith("image/") && cleanString(photo.assetUrl));
+    const image = cleanString(firstPhoto?.assetUrl) || cleanString(item.assetUrl);
     return item.variants.flatMap((variant) => {
       if (!isRecord(variant)) return [];
       const sku = cleanString(variant.sku);

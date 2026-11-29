@@ -51,7 +51,7 @@ export async function applyVerifiedInventory(packet:Packet, graphql:Graph) {
   return {ok:true};
 }
 
-function workerShopify() {
+export function workerShopify() {
   const configured=process.env.SHOPIFY_STORE_DOMAIN ?? process.env.SHOPIFY_SHOP ?? "";
   const shop=configured.toLowerCase().replace(/^https:\/\//,"").replace(/\/$/,"");
   const accessToken=process.env.SHOPIFY_ADMIN_ACCESS_TOKEN ?? process.env.SHOPIFY_ACCESS_TOKEN;

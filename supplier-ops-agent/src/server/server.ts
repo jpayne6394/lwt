@@ -1,3 +1,4 @@
+import { redeemProductReview } from "../shopify/reviewed-product-draft.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { validEmersonCartTestTicket } from "./emerson-cart-ticket.ts";
 import { createEmersonPreparationHandoff } from "./emerson-preparation-handoff.ts";
@@ -212,6 +213,16 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
     sendJson(response,200,await inventoryWriterStatus());
     return;
   }
+  if (request.method === "POST" && url.pathname === "/api/suppliers/reviewed-product-draft") {
+    response.setHeader("Cache-Control","no-store");
+    if (supplierLookupAuthorization(request,context)!=="authorized") { sendJson(response,401,{ok:false}); return; }
+    try {
+      const ticket=await readJsonBody(request,512) as {id:string;secret:string};
+      sendJson(response,200,await redeemProductReview(ticket));
+    } catch { sendJson(response,502,{ok:false,reason:"unconfirmed"}); }
+    return;
+  }
+
   if (request.method === "POST" && url.pathname === "/api/suppliers/inventory-apply") {
     response.setHeader("Cache-Control", "no-store");
     if (supplierLookupAuthorization(request,context) !== "authorized") { sendJson(response,401,{ok:false}); return; }
