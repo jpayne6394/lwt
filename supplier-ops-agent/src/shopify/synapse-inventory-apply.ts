@@ -1,7 +1,7 @@
 import { ShopifyAdminGraphqlClient } from "./admin-graphql-client.ts";
 
 const store = "living-well-today-international.myshopify.com";
-const claimUrl = "https://app.livingwellinternational.com/api/inventory-worker/claim";
+const claimUrl = "https://synapse-lwt.vercel.app/api/inventory-worker/claim";
 export const inventoryRead = `query AuditVariant($id: ID!) {
   shop { myshopifyDomain currencyCode } currentAppInstallation { accessScopes { handle } }
   productVariant(id: $id) { id price compareAtPrice inventoryPolicy product { id status }
