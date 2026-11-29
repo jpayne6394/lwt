@@ -294,10 +294,14 @@ export class WebsiteSupplierAdapter implements SupplierAdapter {
       return products.find((product) => cleanString(product.sku).toUpperCase() === wanted) ?? null;
     }
 
+    const detailUrl = this.supplier.id === "desbio" && context.productPath && /^\/product\/[a-z0-9-]{1,120}\/$/.test(context.productPath)
+      ? this.#safeUrl(new URL(context.productPath, "https://desbio.com").href, "product detail") : undefined;
     let phase = "catalog_lookup";
     if (this.#sessionCookieHeader && this.supplier.id !== "physicians-standard") {
       try {
-        const record = await this.#lookupWordPressProductFromSession(wanted);
+        const record = detailUrl
+          ? await this.#fetchAuthenticatedWordPressHtml(detailUrl).then(page => wooCommerceRecordFromHtml(page.html, wanted, page.responseUrl))
+          : await this.#lookupWordPressProductFromSession(wanted);
         if (!record) return null;
         return normalizeSupplierRecord({
           supplierId: this.supplier.id,
@@ -329,13 +333,13 @@ export class WebsiteSupplierAdapter implements SupplierAdapter {
       const page = await browserContext.newPage();
       const exactSearchUrl = this.supplier.id === "physicians-standard"
         ? undefined
-        : this.#wordPressSearchUrl(wanted);
+        : detailUrl ?? this.#wordPressSearchUrl(wanted);
       phase = "authentication";
       await this.#openAuthenticatedProducts(browserContext, page, exactSearchUrl);
       phase = "catalog_lookup";
       const record = this.supplier.id === "physicians-standard"
         ? await this.#lookupProtectedShopifyProduct(browserContext, page, wanted)
-        : await this.#lookupWordPressProduct(page, wanted, true);
+        : detailUrl ? await readWooCommerceProductPage(page, wanted) : await this.#lookupWordPressProduct(page, wanted, true);
       if (!record) return null;
       phase = "normalization";
       return normalizeSupplierRecord({

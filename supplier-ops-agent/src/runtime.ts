@@ -92,10 +92,10 @@ export async function createRuntime() {
       }
       return adapter.verifyLogin();
     }));
-  const lookupSupplierProduct = async (input: { supplierKey: string; supplierSku: string }) => {
+  const lookupSupplierProduct = async (input: { supplierKey: string; supplierSku: string; productPath?: string }) => {
     const adapter = adapters.find((candidate) => candidate.supplier.id === input.supplierKey);
     if (!adapter) return null;
-    if (adapter.lookupProduct) return adapter.lookupProduct(input.supplierSku, { dryRun: true });
+    if (adapter.lookupProduct) return adapter.lookupProduct(input.supplierSku, { dryRun: true, productPath: input.productPath });
     const products = await adapter.fetchProducts({ dryRun: true });
     const wanted = normalizeSku(input.supplierSku);
     return products.find((product) => normalizeSku(product.sku) === wanted) ?? null;

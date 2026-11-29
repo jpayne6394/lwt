@@ -34,7 +34,7 @@ export type ServerContext = {
   alerts: AlertService;
   runNow: (dryRun: boolean) => Promise<void>;
   checkConnections?: () => Promise<SupplierConnectionCheck[]>;
-  lookupSupplierProduct?: (input: { supplierKey: string; supplierSku: string }) => Promise<SupplierProduct | null>;
+  lookupSupplierProduct?: (input: { supplierKey: string; supplierSku: string; productPath?: string }) => Promise<SupplierProduct | null>;
   shopifyApiKey?: string;
   memoryService?: AgentMemoryService;
   intelligenceService?: IntelligenceService;
@@ -413,7 +413,10 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
       const code = error instanceof Error && error.message === "Request body is too large"
         ? "supplier_lookup_body_too_large"
         : "supplier_lookup_failed";
-      sendJson(response, 502, { error: code });
+      const kind = error && typeof error === "object" && "kind" in error ? String(error.kind) : "";
+      const reason = ["verification_required","two_factor_required","login_failed","not_configured","parse_failed"].includes(kind)
+        ? kind : error instanceof Error && /timeout|timed out/i.test(error.name+" "+error.message) ? "timeout" : "unavailable";
+      sendJson(response, 502, { error: code, reason });
     }
     return;
   }
@@ -766,17 +769,21 @@ function supplierLookupAuthorization(request: IncomingMessage, context: ServerCo
 function supplierLookupInput(
   value: unknown,
   allowedSupplierKeys: ReadonlySet<string>,
-): { supplierKey: string; supplierSku: string } | null {
+): { supplierKey: string; supplierSku: string; productPath?: string } | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
   if (
-    Object.keys(raw).length !== 2 ||
+    Object.keys(raw).some(key => !["supplierKey", "supplierSku", "productPath"].includes(key)) ||
     typeof raw.supplierKey !== "string" ||
     !allowedSupplierKeys.has(raw.supplierKey) ||
     typeof raw.supplierSku !== "string"
   ) return null;
   const supplierSku = raw.supplierSku.trim();
   if (!/^[A-Za-z0-9][A-Za-z0-9._:/+ -]{0,119}$/.test(supplierSku)) return null;
+  if (raw.productPath !== undefined) {
+    if (raw.supplierKey !== "desbio" || typeof raw.productPath !== "string" || !/^\/product\/[a-z0-9-]{1,120}\/$/.test(raw.productPath)) return null;
+    return { supplierKey: raw.supplierKey, supplierSku, productPath: raw.productPath };
+  }
   return { supplierKey: raw.supplierKey, supplierSku };
 }
 

@@ -28,6 +28,7 @@ export type SupplierConfig = {
 export type SupplierAdapterContext = {
   now?: Date;
   dryRun?: boolean;
+  productPath?: string;
 };
 
 export type SupplierAdapter = {
