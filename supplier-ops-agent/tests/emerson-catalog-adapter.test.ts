@@ -8,6 +8,7 @@ import {
   emersonChallengeCode,
   parseEmersonCatalogUrls,
   requiresSignIn,
+  renderedEmersonRecords,
 } from "../src/suppliers/emerson-catalog-adapter.ts";
 import type { SupplierConfig } from "../src/suppliers/types.ts";
 import { SupplierAdapterError } from "../src/suppliers/types.ts";
@@ -19,6 +20,16 @@ const emerson: SupplierConfig = {
   brands: ["Pure Encapsulations"],
   notes: "",
 };
+
+test("rendered Emerson cards retain an explicitly labelled suggested price", () => {
+  const record = (text: string) => {
+    const card = { innerText: text, querySelectorAll: () => [], querySelector: () => null };
+    const link = { closest: () => card, getAttribute: (key: string) => key === "href" ? "/products/detail/EXAMPLE" : "Example" };
+    return renderedEmersonRecords([link as unknown as Element])[0];
+  };
+  assert.equal(record("MSRP: $39.95\nYour price $20.00")?.msrp, "39.95");
+  assert.equal(record("Your price $20.00")?.msrp, undefined);
+});
 
 test("normal Emerson reCAPTCHA legal footer is not an active verification challenge", () => {
   assert.equal(emersonChallengeCode("This page is protected by reCAPTCHA, and subject to Google Privacy Policy and Terms of Service."), null);

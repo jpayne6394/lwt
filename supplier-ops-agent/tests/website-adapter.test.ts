@@ -695,7 +695,7 @@ test("WooCommerce search HTML extracts absolute product links without inline mar
   );
 });
 
-test("protected Shopify exact reads preserve decimal prices as MSRP and sale price", () => {
+test("protected Shopify exact reads preserve the catalog and sale prices", () => {
   const record = protectedShopifyRecord(
     {
       products: [{
@@ -721,7 +721,7 @@ test("protected Shopify exact reads preserve decimal prices as MSRP and sale pri
     brand: "Physicians' Standard",
     sku: "PS-100",
     available: true,
-    msrp: 49.99,
+    list_price: 49.99,
     sale_price: 42.5,
     url: "https://www.physiciansstandard.com/products/professional-formula",
     image: "https://www.physiciansstandard.com/formula.jpg",

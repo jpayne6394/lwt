@@ -1127,6 +1127,7 @@ export function renderedEmersonRecords(links: Element[]): Record<string, unknown
     const brand = titled.find((value) => value !== title);
     const variant = (card.querySelector<HTMLElement>('[data-testid="aviary-dropdown-button-base"]')?.innerText ?? "")
       .trim();
+    const recommended = card.innerText.match(/\b(?:MSRP|(?:manufacturer.s\s+)?suggested retail price)\s*:?\s*\$\s*(\d+(?:,\d{3})*(?:\.\d{2})?)(?![\d.,])/i);
     const prices = Array.from(card.innerText.matchAll(/\$\s*([0-9]+(?:\.[0-9]{1,2})?)/g))
       .map((match) => Number(match[1]))
       .filter(Number.isFinite);
@@ -1139,6 +1140,7 @@ export function renderedEmersonRecords(links: Element[]): Record<string, unknown
       brand,
       sku,
       cost: prices.at(-1),
+      ...(recommended ? { msrp: recommended[1] } : {}),
       available: addButton ? !addButton.disabled : undefined,
       url: new URL(href, "https://emersonecologics.com").toString(),
       image,
