@@ -4,7 +4,7 @@ const store = "living-well-today-international.myshopify.com";
 const claimUrl = "https://synapse-lwt.vercel.app/api/inventory-worker/claim";
 export const inventoryRead = `query AuditVariant($id: ID!) {
   shop { myshopifyDomain currencyCode } currentAppInstallation { accessScopes { handle } }
-  productVariant(id: $id) { id price compareAtPrice inventoryPolicy product { id status }
+  productVariant(id: $id) { id sku title price compareAtPrice inventoryPolicy product { id status title handle vendor }
     inventoryItem { id tracked inventoryLevels(first: 2) { nodes { id location { id } quantities(names:["available"]) { name quantity } } pageInfo { hasNextPage } } }
   }
 }`;
@@ -16,8 +16,8 @@ export const priceWrite = `mutation AuditSale($productId:ID!, $variants:[Product
 }`;
 
 type Ticket = { id: string; secret: string };
-type Packet = {shop:string; before:{productId:string;variantId:string;inventoryItemId:string;levelId:string|null;available:number|null;policy:string;price:number;compareAt:number|null}; targets:{quantity?:number;price?:number;compareAt?:number|null}};
-type Variant = { id:string;price:string;compareAtPrice:string|null;inventoryPolicy:string;product:{id:string;status:string};inventoryItem:{id:string;tracked:boolean;inventoryLevels:{nodes:{id:string;location:{id:string};quantities:{name:string;quantity:number}[]}[];pageInfo:{hasNextPage:boolean}}}};
+type Packet = {shop:string; before:{sku?:string;option?:string;title?:string;handle?:string;brand?:string;productId:string;variantId:string;inventoryItemId:string;levelId:string|null;available:number|null;policy:string;price:number;compareAt:number|null}; targets:{quantity?:number;price?:number;compareAt?:number|null}};
+type Variant = { id:string;sku?:string;title?:string;price:string;compareAtPrice:string|null;inventoryPolicy:string;product:{id:string;status:string;title?:string;handle?:string;vendor?:string};inventoryItem:{id:string;tracked:boolean;inventoryLevels:{nodes:{id:string;location:{id:string};quantities:{name:string;quantity:number}[]}[];pageInfo:{hasNextPage:boolean}}}};
 type Graph = (q:string,v:Record<string,unknown>)=>Promise<any>;
 
 export async function applyVerifiedInventory(packet:Packet, graphql:Graph) {
@@ -29,6 +29,9 @@ export async function applyVerifiedInventory(packet:Packet, graphql:Graph) {
   const data=current.data, variant:Variant|undefined=data?.productVariant;
   if (data?.shop?.myshopifyDomain!==store || data.shop.currencyCode!=="USD" || !variant || variant.id!==before.variantId || variant.product.id!==before.productId
     || variant.product.status!=="ACTIVE" || variant.inventoryItem.id!==before.inventoryItemId) return blocked("store_changed");
+  if (before.option!==undefined && (before.option!==(variant.title ?? "") || before.sku!==(variant.sku ?? "") ||
+    before.title!==(variant.product.title ?? "") || before.handle!==(variant.product.handle ?? "") || before.brand!==(variant.product.vendor ?? "")))
+    return blocked("store_changed");
   const grants=new Set(data.currentAppInstallation?.accessScopes?.map((s:{handle:string})=>s.handle));
   if ((targets.quantity!==undefined && !grants.has("write_inventory")) || (targets.price!==undefined && !grants.has("write_products"))) return blocked("writer_scope_missing");
   const levels=variant.inventoryItem.inventoryLevels, level=levels.nodes[0];
