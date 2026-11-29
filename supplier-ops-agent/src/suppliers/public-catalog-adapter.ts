@@ -128,7 +128,7 @@ export function recordsFromShopify(body: unknown, sourceUrl: string, supplierId:
         sku,
         available: typeof variant.available === "boolean" ? variant.available : undefined,
         sale_state: price !== undefined && "compare_at_price" in variant ? (onSale ? "sale" : "regular") : undefined,
-        msrp: onSale ? compareAt : price,
+        list_price: onSale ? compareAt : price,
         sale_price: onSale ? price : undefined,
         url: handle ? `${origin}/products/${encodeURIComponent(handle)}` : undefined,
         image,
@@ -166,7 +166,7 @@ export function recordsFromSquarespace(body: unknown, sourceUrl: string, supplie
         available: unlimited ? true : quantity !== undefined ? quantity > 0 : undefined,
         sale_state: typeof variant.onSale === "boolean" && price !== undefined ? (variant.onSale ? "sale" : "regular") : undefined,
         quantity: unlimited ? undefined : quantity,
-        msrp: price === undefined ? undefined : price / 100,
+        list_price: price === undefined ? undefined : price / 100,
         sale_price: onSale ? salePrice! / 100 : undefined,
         url: fullUrl ? new URL(fullUrl, origin).toString() : undefined,
         image,
@@ -197,7 +197,7 @@ export function recordsFromWooCommerceHtml(html: string, supplierId: string): Re
       sku,
       available: stockStatus === "instock" ? true : stockStatus === "outofstock" ? false : undefined,
       quantity: parseFiniteNumber(data.stocklevel),
-      msrp: parseFiniteNumber(data.price),
+      list_price: parseFiniteNumber(data.price),
       url: cleanString(data.productlink),
     }];
   });

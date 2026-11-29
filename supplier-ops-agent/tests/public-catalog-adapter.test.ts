@@ -74,6 +74,7 @@ test("public Squarespace catalog maps variant cents, stock, and exact SKU", asyn
 
   const product = await adapter.lookupProduct("PK-101");
   assert.equal(product?.msrp, 24);
+  assert.equal(product?.suggestedRetailPrice, undefined);
   assert.equal(product?.salePrice, 20);
   assert.equal(product?.quantity, 7);
   assert.equal(product?.stockStatus, "in_stock");
@@ -114,7 +115,7 @@ test("public WooCommerce HTML parser reads encoded exact-SKU product data withou
     sku: "SF-1",
     available: true,
     quantity: 12,
-    msrp: 35,
+    list_price: 35,
     url: "https://catalog.example.test/product/systemic-formula/",
   }]);
 });

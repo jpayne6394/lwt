@@ -1252,7 +1252,8 @@ function recordFromProduct(state: ApolloState, product: Record<string, unknown>)
       variant.wholesalePrice,
       variant.customerPrice,
     ),
-    msrp: firstPresent(variant.msrp, variant.retailPrice, variant.listPrice),
+    msrp: variant.msrp,
+    list_price: firstPresent(variant.retailPrice, variant.listPrice),
     sale_price: firstPresent(variant.salePrice, variant.promoPrice, variant.discountPrice),
     url:
       productSlug && productId && emersonVariantId

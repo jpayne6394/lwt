@@ -453,6 +453,7 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
           quantity: product.quantity,
           cost: product.cost,
           msrp: product.msrp,
+          suggestedRetailPrice: product.suggestedRetailPrice,
           salePrice: product.salePrice,
           saleState: product.saleState,
           sourceUrl: product.productUrl,

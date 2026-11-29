@@ -11,6 +11,7 @@ export type SupplierProduct = {
   quantity?: number;
   cost?: number;
   msrp?: number;
+  suggestedRetailPrice?: number;
   salePrice?: number;
   saleState?: "sale" | "regular";
   productUrl?: string;

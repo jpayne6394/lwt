@@ -1002,7 +1002,7 @@ export function protectedShopifyRecord(
       brand: cleanString(product.vendor),
       sku: cleanString(variant.sku),
       available: typeof variant.available === "boolean" ? variant.available : undefined,
-      msrp: onSale ? compareAt : price,
+      list_price: onSale ? compareAt : price,
       sale_price: onSale ? price : undefined,
       url: handle ? `${origin}/products/${encodeURIComponent(handle)}` : undefined,
       image: isRecord(product.image) ? cleanString(product.image.src) : undefined,

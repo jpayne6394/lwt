@@ -35,12 +35,23 @@ test("supplier normalization maps mixed source records into the shared product s
       quantity: 4,
       cost: 17.95,
       msrp: 36,
+      suggestedRetailPrice: 36,
       salePrice: 30,
       productUrl: "https://example.com/mold",
       imageUrls: ["https://example.com/mold.png"],
       capturedAt: "2026-05-24T12:00:00.000Z",
     },
   );
+});
+
+test("only explicit supplier recommendations are displayed as suggested retail", () => {
+  const normalize = (record: Record<string, unknown>) => normalizeSupplierRecord({
+    supplierId: "supplier", supplierName: "Supplier", capturedAt: "2026-11-29", record,
+  });
+  assert.equal(normalize({ list_price: 25, cost: 12, map: 19, price: 25, sale_price: 20 }).suggestedRetailPrice, undefined);
+  assert.equal(normalize({ suggested_retail_price: "$29.95", price: 25 }).suggestedRetailPrice, 29.95);
+  assert.equal(normalize({ msrp: "from $20 to $25" }).suggestedRetailPrice, undefined);
+  assert.equal(normalize({ msrp: -1 }).suggestedRetailPrice, undefined);
 });
 
 test("supplier registry includes the v1 supplier coverage", () => {

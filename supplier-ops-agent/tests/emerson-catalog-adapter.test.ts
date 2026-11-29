@@ -250,6 +250,7 @@ test("Emerson session adapter maps authenticated catalog state and sends the coo
     quantity: 12,
     cost: 17.55,
     msrp: 27.99,
+    suggestedRetailPrice: 27.99,
     salePrice: undefined,
     productUrl:
       "https://www.emersonecologics.com/products/detail/Pure-Encapsulations/magnesium-glycinate-120-mg/product-1/MAG49",

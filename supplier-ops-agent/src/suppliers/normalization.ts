@@ -9,6 +9,11 @@ export type NormalizeSupplierRecordInput = {
 
 export function normalizeSupplierRecord(input: NormalizeSupplierRecordInput): SupplierProduct {
   const record = input.record;
+  // Legacy msrp also holds catalog prices. Only explicitly identified recommendations belong on a review.
+  const rawSuggested = first(record, ["suggestedRetailPrice", "suggested_retail_price", "msrp", "MSRP"]);
+  const suggested = typeof rawSuggested === "number" ? rawSuggested :
+    typeof rawSuggested === "string" && /^\$?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$/.test(rawSuggested.trim())
+      ? Number(rawSuggested.trim().replace(/[$,]/g, "")) : undefined;
   const imageUrls = parseImages(first(record, ["imageUrls", "images", "image", "image_url"]));
 
   return {
@@ -22,6 +27,7 @@ export function normalizeSupplierRecord(input: NormalizeSupplierRecordInput): Su
     quantity: parseQuantity(first(record, ["quantity", "qty", "available_quantity", "stock"])),
     cost: parseMoney(first(record, ["cost", "wholesale", "unit_cost", "price_cost"])),
     msrp: parseMoney(first(record, ["msrp", "list_price", "retail_price", "map", "price"])),
+    ...(suggested !== undefined && Number.isFinite(suggested) && suggested > 0 ? { suggestedRetailPrice: suggested } : {}),
     salePrice: parseMoney(first(record, ["salePrice", "sale_price", "discount_price", "promo_price"])),
     ...(record.sale_state === "regular" ? { saleState: "regular" as const } : {}),
     productUrl: cleanString(first(record, ["url", "productUrl", "product_url"])) || undefined,
