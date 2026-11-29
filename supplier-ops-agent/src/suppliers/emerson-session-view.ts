@@ -7,6 +7,8 @@ export type ObserveSignIn = (event: SignInObservation) => void;
 export type SavedEmersonSessionStatus = "account_verified" | "saved_session_missing" | "saved_session_expired"
   | "saved_session_unconfirmed" | "challenge_required" | "mfa_required" | "unavailable";
 
+const rejectedSignIn = new Set<SessionNotice>(["security_check_failed", "account_locked", "too_many_attempts", "access_denied"]);
+
 export function classifySignInNotice(text: string): SessionNotice | undefined {
   if (/too many (?:failed )?(?:requests|attempts|login|sign.in)|rate limit(?:ed| exceeded)/i.test(text)) return "too_many_attempts";
   if (/access (?:has been )?(?:denied|blocked)/i.test(text)) return "access_denied";
@@ -29,12 +31,14 @@ export async function observeHeldSignIn(page: Page, publish: ObserveSignIn, init
   };
   if (!permitted()) return false;
   try {
+    if (rejectedSignIn.has(notice)) return false;
     do {
       const alerts = page.locator('[role="alert"]:visible, [aria-live="assertive"]:visible, [role="dialog"]:visible');
       const content = await alerts.allInnerTexts().catch(() => undefined);
       if (!permitted()) break;
       const current = content && classifySignInNotice(content.join(" ").slice(0, 8192));
       if (current) { notice = current; observedAt = new Date().toISOString(); }
+      if (rejectedSignIn.has(notice)) break;
       publish({ notice, observedAt, expiresAt, open: true });
       if (verifyAccount) {
         if (notice !== "code_requested") return false;
