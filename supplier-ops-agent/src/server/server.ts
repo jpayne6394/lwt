@@ -173,6 +173,23 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
     return;
   }
 
+  if (request.method === "POST" && url.pathname === "/api/suppliers/inventory-review") {
+    response.setHeader("Cache-Control","no-store");
+    if (supplierLookupAuthorization(request,context)!=="authorized") { sendJson(response,401,{ok:false}); return; }
+    try {
+      const {supplierKey}=await readJsonBody(request,240) as {supplierKey:string};
+      if (!context.suppliers.some(s=>s.id===supplierKey)) { sendJson(response,400,{ok:false}); return; }
+      const [changes,mappings]=await Promise.all([context.repository.recentChanges(200),context.repository.listMappings()]);
+      const candidates=changes.flatMap(change=>{
+        if (change.type!=="draft_product"||change.supplierProduct.supplierId!==supplierKey) return [];
+        const p=change.supplierProduct;
+        return p.sku && p.title ? [{sku:p.sku,title:p.title,at:p.capturedAt,url:p.productUrl}] : [];
+      });
+      const known=mappings.filter(m=>m.supplierId===supplierKey && m.supplierSku).slice(0,200)
+        .map(m=>({sku:m.supplierSku,variant:m.shopifyVariantId}));
+      sendJson(response,200,{ok:true,candidates,known}); return;
+    } catch { sendJson(response,503,{ok:false}); return; }
+  }
   if (request.method === "POST" && url.pathname === "/api/suppliers/inventory-access") {
     response.setHeader("Cache-Control","no-store");
     if (supplierLookupAuthorization(request,context)!=="authorized") { sendJson(response,401,{ok:false}); return; }
