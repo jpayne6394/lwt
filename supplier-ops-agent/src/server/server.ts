@@ -3,6 +3,7 @@ import { validEmersonCartTestTicket } from "./emerson-cart-ticket.ts";
 import { createEmersonPreparationHandoff } from "./emerson-preparation-handoff.ts";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { URL } from "node:url";
+import { redeemInventoryAudit } from "../shopify/synapse-inventory-apply.ts";
 
 import type { AlertService } from "../alerts/alert-service.ts";
 import { buildIntelligenceExport, type IntelligenceExportFormat, type IntelligenceExportKind } from "../agents/intelligenceExportService.ts";
@@ -169,6 +170,17 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
       ok: true,
       sourceRevision: /^[a-f0-9]{40}$/i.test(context.sourceRevision ?? "") ? context.sourceRevision : null,
     });
+    return;
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/suppliers/inventory-apply") {
+    response.setHeader("Cache-Control", "no-store");
+    if (supplierLookupAuthorization(request,context) !== "authorized") { sendJson(response,401,{ok:false}); return; }
+    try {
+      const ticket = await readJsonBody(request,512) as {id:string;secret:string};
+      // The read bearer alone cannot authorize a write. Synapse must redeem this single-use exact variant grant.
+      sendJson(response,200,await redeemInventoryAudit(ticket));
+    } catch { sendJson(response,502,{ok:false,reason:"shopify_rejected"}); }
     return;
   }
 
@@ -391,6 +403,7 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
           cost: product.cost,
           msrp: product.msrp,
           salePrice: product.salePrice,
+          saleState: product.saleState,
           sourceUrl: product.productUrl,
           observedAt: product.capturedAt,
           flags: ["read_only", "no_cart_action", "no_order_action"],

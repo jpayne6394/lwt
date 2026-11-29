@@ -815,7 +815,8 @@ export function wooCommerceSimpleRecord(
     title: cleanString(input.title),
     sku,
     cost: lastMoney(cleanString(input.priceText)),
-    available: /in stock|available/i.test(cleanString(input.stockText)),
+    available: /\bout of stock\b|\bunavailable\b|\bsold out\b/i.test(cleanString(input.stockText)) ? false
+      : /\bin stock\b/i.test(cleanString(input.stockText)) ? true : undefined,
     url: productUrl,
     image: cleanString(input.image) || undefined,
   };
@@ -846,7 +847,7 @@ export function wooCommerceVariationRecord(
     title: attributes ? `${productTitle} (${attributes})` : productTitle,
     sku: cleanString(variant.sku),
     cost: parseFiniteNumber(variant.display_price),
-    available: Boolean(variant.is_in_stock),
+    available: typeof variant.is_in_stock === "boolean" ? variant.is_in_stock : undefined,
     url: productUrl,
     image,
   };
@@ -996,7 +997,7 @@ export function protectedShopifyRecord(
       title: variantTitle && variantTitle !== "Default Title" ? `${title} (${variantTitle})` : title,
       brand: cleanString(product.vendor),
       sku: cleanString(variant.sku),
-      available: Boolean(variant.available),
+      available: typeof variant.available === "boolean" ? variant.available : undefined,
       msrp: onSale ? compareAt : price,
       sale_price: onSale ? price : undefined,
       url: handle ? `${origin}/products/${encodeURIComponent(handle)}` : undefined,

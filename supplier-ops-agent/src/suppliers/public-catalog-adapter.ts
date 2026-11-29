@@ -60,7 +60,8 @@ export class PublicCatalogSupplierAdapter implements SupplierAdapter {
       throw new SupplierAdapterError(this.supplier.id, "parse_failed", `${this.supplier.name} supplier SKU is invalid`);
     }
     const products = await this.fetchProducts(context);
-    return products.find((product) => cleanString(product.sku).toUpperCase() === wanted) ?? null;
+    const exact = products.filter(product => cleanString(product.sku).toUpperCase() === wanted);
+    return exact.length === 1 ? exact[0] : null;
   }
 
   async #readRecords(): Promise<Record<string, unknown>[]> {
@@ -125,7 +126,8 @@ export function recordsFromShopify(body: unknown, sourceUrl: string, supplierId:
         title: variantTitle && variantTitle !== "Default Title" ? `${title} (${variantTitle})` : title,
         brand: vendor,
         sku,
-        available: Boolean(variant.available),
+        available: typeof variant.available === "boolean" ? variant.available : undefined,
+        sale_state: price !== undefined && "compare_at_price" in variant ? (onSale ? "sale" : "regular") : undefined,
         msrp: onSale ? compareAt : price,
         sale_price: onSale ? price : undefined,
         url: handle ? `${origin}/products/${encodeURIComponent(handle)}` : undefined,
@@ -158,7 +160,8 @@ export function recordsFromSquarespace(body: unknown, sourceUrl: string, supplie
       return [{
         title,
         sku,
-        available: unlimited || (quantity ?? 0) > 0,
+        available: unlimited ? true : quantity !== undefined ? quantity > 0 : undefined,
+        sale_state: typeof variant.onSale === "boolean" && price !== undefined ? (variant.onSale ? "sale" : "regular") : undefined,
         quantity: unlimited ? undefined : quantity,
         msrp: price === undefined ? undefined : price / 100,
         sale_price: onSale ? salePrice! / 100 : undefined,
@@ -189,7 +192,7 @@ export function recordsFromWooCommerceHtml(html: string, supplierId: string): Re
       title,
       brand: cleanString(data.item_brand),
       sku,
-      available: stockStatus === "instock",
+      available: stockStatus === "instock" ? true : stockStatus === "outofstock" ? false : undefined,
       quantity: parseFiniteNumber(data.stocklevel),
       msrp: parseFiniteNumber(data.price),
       url: cleanString(data.productlink),

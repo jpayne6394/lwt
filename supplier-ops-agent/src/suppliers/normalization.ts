@@ -23,6 +23,7 @@ export function normalizeSupplierRecord(input: NormalizeSupplierRecordInput): Su
     cost: parseMoney(first(record, ["cost", "wholesale", "unit_cost", "price_cost"])),
     msrp: parseMoney(first(record, ["msrp", "list_price", "retail_price", "map", "price"])),
     salePrice: parseMoney(first(record, ["salePrice", "sale_price", "discount_price", "promo_price"])),
+    ...(record.sale_state === "regular" ? { saleState: "regular" as const } : {}),
     productUrl: cleanString(first(record, ["url", "productUrl", "product_url"])) || undefined,
     imageUrls: imageUrls.length > 0 ? imageUrls : undefined,
     capturedAt: input.capturedAt,

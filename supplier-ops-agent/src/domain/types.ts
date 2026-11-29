@@ -12,6 +12,7 @@ export type SupplierProduct = {
   cost?: number;
   msrp?: number;
   salePrice?: number;
+  saleState?: "sale" | "regular";
   productUrl?: string;
   imageUrls?: string[];
   capturedAt: string;
