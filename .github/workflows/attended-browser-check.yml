@@ -7,6 +7,10 @@ permissions:
 jobs:
   browser:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        isolation: [docker-default, playwright-recommended]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -19,7 +23,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker run -d --name worker --network none --memory 512m --memory-swap 512m --cpus 0.1 -e DEBUG=pw:browser attended-check
+          settings=()
+          if [[ "${{ matrix.isolation }}" = playwright-recommended ]]; then
+            curl --fail --silent --show-error --location https://raw.githubusercontent.com/microsoft/playwright/v1.65.1/utils/docker/seccomp_profile.json -o "$RUNNER_TEMP/chromium-seccomp.json"
+            jq -e '.defaultAction == "SCMP_ACT_ERRNO"' "$RUNNER_TEMP/chromium-seccomp.json" > /dev/null
+            settings+=(--security-opt "seccomp=$RUNNER_TEMP/chromium-seccomp.json")
+          fi
+          docker run -d --name worker --network none --memory 512m --memory-swap 512m --cpus 0.1 "${settings[@]}" -e DEBUG=pw:browser attended-check
           trap 'docker top worker -eo pid,comm,rss || true; docker logs worker; docker inspect --format "{{.State.Status}} OOM={{.State.OOMKilled}}" worker' EXIT
           docker run --rm --network container:worker attended-check node viewer.mjs
           test "$(docker wait worker)" = 0
