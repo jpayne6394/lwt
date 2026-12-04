@@ -1,0 +1,25 @@
+name: Isolated operator browser check
+on:
+  push:
+    branches: [codex/attended-browser-check-dec03]
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tests/attended-browser
+      - name: Build disposable browser
+        run: docker build -t attended-check tests/attended-browser
+      - name: Exercise the private synthetic desktop under worker limits
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name worker --network none --memory 512m --memory-swap 512m --cpus 0.1 attended-check
+          trap 'docker logs worker; docker inspect --format "{{.State.Status}} OOM={{.State.OOMKilled}}" worker' EXIT
+          docker run --rm --network container:worker attended-check node viewer.mjs
+          test "$(docker wait worker)" = 0
