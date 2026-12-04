@@ -6,6 +6,7 @@ permissions:
   contents: read
 jobs:
   browser:
+    if: "!contains(github.event.head_commit.message, 'native gateway capacity')"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -33,3 +34,37 @@ jobs:
           trap 'docker top worker -eo pid,comm,rss || true; docker logs worker; docker inspect --format "{{.State.Status}} OOM={{.State.OOMKilled}}" worker' EXIT
           docker run --rm --network container:worker attended-check node viewer.mjs
           test "$(docker wait worker)" = 0
+
+  native-capacity:
+    if: contains(github.event.head_commit.message, 'native gateway capacity')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check official gateway and a blank browser within the same resource limit
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=ghcr.io/openclaw/openclaw:2026.12.2-browser@sha256:8c94eb75652413b2f6d8c1f55bdcd3d60210a65e0653e8a9f70590c3f3f78082
+          docker pull "$image"
+          curl -fsSL https://raw.githubusercontent.com/microsoft/playwright/v1.65.1/utils/docker/seccomp_profile.json -o "$RUNNER_TEMP/chromium.json"
+          jq -e '.defaultAction == "SCMP_ACT_ERRNO"' "$RUNNER_TEMP/chromium.json" > /dev/null
+          export OPENCLAW_GATEWAY_TOKEN="$(openssl rand -hex 32)"
+          docker run -d --name native --init --network none --memory 512m --memory-swap 512m --cpus 0.1 --user node --security-opt "seccomp=$RUNNER_TEMP/chromium.json" -e OPENCLAW_GATEWAY_TOKEN "$image" node dist/index.js gateway --allow-unconfigured --bind loopback
+          trap 'docker inspect --format "status={{.State.Status}} exit={{.State.ExitCode}} OOM={{.State.OOMKilled}}" native; docker logs native 2>&1 | grep -Ei "heap limit|out of memory|invalid config|unknown (command|option)|listening on|cannot find module" | tail -10 || true' EXIT
+          ready=false
+          for tick in {1..120}; do
+            if [[ "$(docker inspect --format '{{.State.Running}}' native)" != true ]]; then break; fi
+            if docker exec native curl -sf --max-time 2 http://127.0.0.1:18789/readyz > /dev/null; then ready=true; break; fi
+            if (( tick % 5 == 0 )); then docker stats --no-stream --format 'Gateway memory {{.MemUsage}}' native; fi
+            sleep 2
+          done
+          if [[ "$ready" != true ]]; then echo 'The native gateway did not become ready within the limit.'; exit 1; fi
+          echo 'The native gateway is ready.'
+          docker exec native sh -ec '
+            browser="$(find /home/node/.cache/ms-playwright /opt /ms-playwright -path "*/chrome-linux*/chrome" -type f -print -quit 2>/dev/null || true)"
+            if [ -z "$browser" ]; then browser="$(command -v chromium || command -v google-chrome || true)"; fi
+            test -n "$browser" || { echo "Packaged full Chromium not found."; exit 2; }
+            timeout 90 "$browser" --headless --disable-gpu --disable-background-networking --no-first-run --user-data-dir=/tmp/offline-blank-profile --dump-dom about:blank | grep -F "<body></body>"
+          '
+          docker exec native curl -sf --max-time 5 http://127.0.0.1:18789/readyz > /dev/null
+          echo 'PASS native gateway remained ready while full Chromium opened a blank page.'
