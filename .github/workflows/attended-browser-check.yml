@@ -49,7 +49,7 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/microsoft/playwright/v1.65.1/utils/docker/seccomp_profile.json -o "$RUNNER_TEMP/chromium.json"
           jq -e '.defaultAction == "SCMP_ACT_ERRNO"' "$RUNNER_TEMP/chromium.json" > /dev/null
           export OPENCLAW_GATEWAY_TOKEN="$(openssl rand -hex 32)"
-          docker run -d --name native --init --network none --memory 512m --memory-swap 512m --cpus 0.1 --user node --security-opt "seccomp=$RUNNER_TEMP/chromium.json" -e OPENCLAW_GATEWAY_TOKEN "$image" node dist/index.js gateway --allow-unconfigured --bind loopback
+          docker run -d --name native --init --network none --memory 2g --memory-swap 2g --cpus 1 --user node --security-opt "seccomp=$RUNNER_TEMP/chromium.json" -e OPENCLAW_GATEWAY_TOKEN "$image" node dist/index.js gateway --allow-unconfigured --bind loopback
           trap 'docker inspect --format "status={{.State.Status}} exit={{.State.ExitCode}} OOM={{.State.OOMKilled}}" native; docker logs native 2>&1 | grep -Ei "heap limit|out of memory|invalid config|unknown (command|option)|listening on|cannot find module" | tail -10 || true' EXIT
           ready=false
           for tick in {1..120}; do
