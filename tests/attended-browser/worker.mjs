@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { chromium } from 'playwright';
+console.log('Fixture service started');
 
 // A private loopback viewer for this disposable, offline test container only.
 const vnc = spawn('x11vnc', ['-display', process.env.DISPLAY, '-localhost', '-rfbport', '5900', '-nopw', '-forever', '-noxdamage', '-nosel'], { stdio: 'ignore' });
@@ -21,7 +22,9 @@ const server = createServer((req, res) => {
 }).listen(7080, '127.0.0.1');
 let browser;
 try {
+  console.log('Launching isolated Chromium in the native display');
   browser = await chromium.launch({ headless: false, chromiumSandbox: true, timeout: 120000, args: ['--kiosk'] });
+  console.log('Chromium launched');
   const context = await browser.newContext({ viewport: null, offline: true });
   const original = await context.newPage();
   const mutations = [];

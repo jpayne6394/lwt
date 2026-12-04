@@ -19,7 +19,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker run -d --name worker --network none --memory 512m --memory-swap 512m --cpus 0.1 attended-check
-          trap 'docker logs worker; docker inspect --format "{{.State.Status}} OOM={{.State.OOMKilled}}" worker' EXIT
+          docker run -d --name worker --network none --memory 512m --memory-swap 512m --cpus 0.1 -e DEBUG=pw:browser attended-check
+          trap 'docker top worker -eo pid,comm,rss || true; docker logs worker; docker inspect --format "{{.State.Status}} OOM={{.State.OOMKilled}}" worker' EXIT
           docker run --rm --network container:worker attended-check node viewer.mjs
           test "$(docker wait worker)" = 0

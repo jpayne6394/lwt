@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 let ready = false;
-for (let i = 0; i < 120; i++) {
+for (let i = 0; i < 190; i++) {
   ready = await fetch('http://127.0.0.1:7080/ready').then(r => r.ok).catch(() => false);
   if (ready) break;
   await new Promise(resolve => setTimeout(resolve, 1000));
