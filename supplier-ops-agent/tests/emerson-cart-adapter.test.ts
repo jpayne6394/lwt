@@ -119,9 +119,10 @@ test("positive pre-mutation expiry can renew once, but challenge and unknown car
 });
 
 /** Unit-only deterministic DOM model of the observed controls; this is not live supplier evidence. */
-function providerHarness(options: { signedInOrigin?: string; existingCart?: boolean; noEmptyProof?: boolean; wrongVariant?: boolean; shippingMismatch?: boolean;
+function providerHarness(options: { delayedProfile?: boolean; delayedCartCount?: boolean; signedInOrigin?: string; existingCart?: boolean; noEmptyProof?: boolean; wrongVariant?: boolean; shippingMismatch?: boolean;
   loseShippingOnReload?: boolean; addFailure?: boolean; challenge?: string; expired?: boolean; existingAddress?: boolean; missingRemove?: boolean } = {}) {
   const events: string[] = [];
+  let profileReads = 0, profileMenuOpen = false, cartCountReady = !options.delayedCartCount;
   let url = options.signedInOrigin ? new URL("/shop", options.signedInOrigin).href : "about:blank", popover = false, packageOpen = false, sku = "DY0001", quantity = "1", modalOpen = false;
   let billingSame = true, addressSaved = Boolean(options.existingAddress), selected = false, shippingVisits = 0;
   const cart = options.existingCart ? [{ supplierSku: "DY0007", quantity: 1 }] : [] as Array<{ supplierSku: string; quantity: number }>;
@@ -130,7 +131,10 @@ function providerHarness(options: { signedInOrigin?: string; existingCart?: bool
   const matches = (name: string | RegExp | undefined, value: string) => name instanceof RegExp ? name.test(value) : name === value;
   const loc = (kind: string, index = 0): any => {
     const isVisible = () => {
-      if (kind === "account") return !options.expired;
+      if (kind === "account") return !options.expired && !options.delayedProfile;
+      if (kind === "profile") return !!options.delayedProfile;
+      if (kind === "profile-link") return profileMenuOpen;
+      if (kind === "cartbutton") return cartCountReady;
       if (kind === "signin") return Boolean(options.expired);
       if (kind === "never" || kind === "frames") return false;
       if (kind === "empty") return popover && cart.length === 0 && !options.noEmptyProof;
@@ -154,6 +158,7 @@ function providerHarness(options: { signedInOrigin?: string; existingCart?: bool
       isDisabled: async () => kind === "country", isChecked: async () => kind === "billing" ? billingSame : selected,
       count: async () => kind === "never" ? 0 : kind === "radio" && !addressSaved ? 0 : 1,
       waitFor: async (settings: { state: string }) => {
+        if (kind === "cartbutton" && !cartCountReady) { cartCountReady = true; events.push("cart-count-ready"); }
         if (settings.state === "hidden" ? isVisible() : !isVisible()) throw new Error("control not in required state");
       },
       all: async () => {
@@ -163,7 +168,7 @@ function providerHarness(options: { signedInOrigin?: string; existingCart?: bool
         if (kind === "ancestors") return [loc("card")];
         return [self];
       },
-      innerText: async () => kind === "body" ? options.challenge ?? "Account catalog" : kind === "code" ? sku : kind === "stateoption" ? "Virginia"
+      innerText: async () => kind === "profile" ? (++profileReads === 1 ? "undefined" : "Sample Account") : kind === "body" ? options.challenge ?? "Account catalog" : kind === "code" ? sku : kind === "stateoption" ? "Virginia"
         : kind === "recipient" ? "Test Recipient" : kind === "address" ? `${options.shippingMismatch ? "2" : "1"} Example Street - Richmond, Virginia 23220` : "",
       getAttribute: async (attribute: string) => {
         if (kind === "searchlink") return "/products/detail/perfect-amino/DY0001";
@@ -184,6 +189,7 @@ function providerHarness(options: { signedInOrigin?: string; existingCart?: bool
           assert.equal(cart[index].supplierSku, "DY0007"); assert.equal(cart[index].quantity, 1);
           events.push("remove:DY0007"); cart.splice(index, 1); return;
         }
+        if (kind === "profile") { profileMenuOpen = true; events.push("open-profile"); return; }
         if (kind === "cartbutton") { popover = true; return; }
         if (kind === "package") { packageOpen = true; return; }
         if (kind === "option") { sku = options.wrongVariant ? "DY0001" : "DY0007"; packageOpen = false; return; }
@@ -247,6 +253,8 @@ function providerHarness(options: { signedInOrigin?: string; existingCart?: bool
     url: () => url,
     locator: (selector: string) => {
       if (selector === 'a[href$="/DY0007"]') return loc("cartlink");
+      if (selector === 'a[href="/account"]' || selector === 'a[href="/logout?scope=emerson-logout"]') return loc("profile-link");
+      if (selector === 'input[type="password"]') return loc("never");
       if (selector === "body") return loc("body");
       if (selector === '[aria-label="Account Dropdown"]') return loc("account");
       if (selector === 'a[href="/login"]') return loc("signin");
@@ -263,7 +271,7 @@ function providerHarness(options: { signedInOrigin?: string; existingCart?: bool
     getByText: (text: string) => loc(text === "Your cart is empty" ? "empty" : "label"),
     getByRole: (role: string, settings: { name?: string | RegExp } = {}) => {
       if (role === "heading") return loc("heading");
-      if (matches(settings.name, "Toggle profile account settings")) return loc("never");
+      if (matches(settings.name, "Toggle profile account settings")) return loc("profile");
       if (role === "button" && matches(settings.name, `Cart (${cart.reduce((sum, row) => sum + row.quantity, 0)})`)) return loc("cartbutton");
       if (role === "menuitemradio" && matches(settings.name, "300 tablets")) return loc("option");
       if (role === "spinbutton") return loc("cartwidget");
@@ -397,6 +405,59 @@ test("the saved-login test uses the authenticated page through removal and empty
   assert.equal(harness.events.some(event => event.includes("shipping") || event === "closed"), false);
 });
 
+test("a cart test and an inventory read share one sign-in and the cart uses its verified page", async () => {
+  const harness = providerHarness({ signedInOrigin: "https://emersonecologics.com" });
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  let logins = 0, cartBrowserLaunches = 0;
+  const adapter = new EmersonCatalogSupplierAdapter(supplier, {
+    username: "test-operator", password: "test-password",
+    authenticateSessionImpl: async (_input, usePage) => {
+      logins++;
+      assert.ok(usePage);
+      entered.resolve();
+      await release.promise;
+      await usePage("session=renewed", harness.page as unknown as Page);
+      return "session=renewed";
+    },
+    renderCatalogImpl: async (url, header) => {
+      assert.equal(header, "session=renewed");
+      return { responseUrl: url, records: [] };
+    },
+    launchCartBrowserImpl: async () => { cartBrowserLaunches++; throw new Error("unexpected browser"); },
+  });
+  const cart = adapter.testCart();
+  await entered.promise;
+  const inventory = adapter.verifyAuthentication();
+  release.resolve();
+  assert.equal(await cart, "passed");
+  assert.equal((await inventory).status, "connected");
+  assert.equal(logins, 1);
+  assert.equal(cartBrowserLaunches, 0);
+  assert.deepEqual(harness.events.filter(event => /^(add|remove):/.test(event)), ["add:DY0007", "remove:DY0007"]);
+});
+
+test("a declined inventory sign-in also pauses the cart test without resubmitting credentials", async () => {
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  let logins = 0, cartBrowserLaunches = 0;
+  const adapter = new EmersonCatalogSupplierAdapter(supplier, {
+    username: "test-operator", password: "test-password",
+    authenticateSessionImpl: async () => {
+      logins++; entered.resolve(); await release.promise;
+      throw new SupplierAdapterError(supplier.id, "verification_required", "Verification required", "challenge_required");
+    },
+    launchCartBrowserImpl: async () => { cartBrowserLaunches++; throw new Error("unexpected browser"); },
+  });
+  const inventory = adapter.verifyAuthentication();
+  await entered.promise;
+  const cart = adapter.testCart();
+  release.resolve();
+  assert.equal((await inventory).status, "verification_required");
+  assert.equal(await cart, "challenge_required");
+  assert.equal(await adapter.testCart(), "challenge_required");
+  assert.equal(logins, 1);
+  assert.equal(cartBrowserLaunches, 0);
+});
+
 test("the cart test uses the inventory session first even when a password is configured", async () => {
   const harness = providerHarness();
   let launches = 0;
@@ -443,4 +504,30 @@ test("only a positively expired inventory session can open the saved-login brows
     assert.equal(launches, hasLogin ? 2 : 1);
     assert.ok(!harness.events.includes("add:DY0007"));
   }
+});
+
+test("cart test waits for the existing profile to finish loading before reading account proof", async () => {
+  const harness = providerHarness({ delayedProfile: true, signedInOrigin: "https://emersonecologics.com" });
+  assert.equal(await testSignedInEmersonCart(harness.page as unknown as Page), "passed");
+  assert.deepEqual(harness.events.filter(event => /^(open-profile|add:|remove:)/.test(event)), ["open-profile", "add:DY0007", "remove:DY0007"]);
+});
+
+test("cart test waits for the initial count and preserves any cart that loads nonempty", async () => {
+  for (const existingCart of [false, true]) {
+    const harness = providerHarness({ delayedCartCount: true, existingCart });
+    assert.equal(await testEmersonCart("session=test", harness.launch), existingCart ? "existing_cart" : "passed");
+    assert.ok(harness.events.includes("cart-count-ready"));
+    assert.deepEqual(harness.events.filter(event => /^(add|remove):/.test(event)), existingCart ? [] : ["add:DY0007", "remove:DY0007"]);
+  }
+});
+
+test("ordinary order preparation waits for the account and cart on the original verified page", async () => {
+  const harness = providerHarness({ delayedProfile: true, delayedCartCount: true, signedInOrigin: "https://emersonecologics.com" });
+  const receipt = await prepareEmersonCart(command, "session=test", { verifiedPage: harness.page as unknown as Page });
+  assert.equal(receipt.status, "prepared");
+  assert.deepEqual(receipt.items, [{ supplierSku: "DY0007", quantity: 1 }]);
+  assert.equal(receipt.shippingMatches, true);
+  assert.equal(receipt.orderSubmitted, false);
+  assert.equal(receipt.paymentSubmitted, false);
+  assert.equal(harness.events.filter(event => event === "add:DY0007").length, 1);
 });

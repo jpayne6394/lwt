@@ -112,25 +112,13 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     if (!this.#cookieHeader && !this.#canAuthenticate()) return "auth_required";
     const { testEmersonCart, testSignedInEmersonCart } = await import("./emerson-cart-adapter.ts");
     try {
-      if (this.#cookieHeader) {
-        try {
-          return await testEmersonCart(this.#cookieHeader, this.#launchCartBrowser, capture, observe);
-        } catch (error) {
-          // Only a signed-out storefront observed before Add permits a fresh sign-in.
-          if (!(error instanceof EmersonSessionExpiredError)) throw error;
-          if (!this.#canAuthenticate()) return "auth_required";
-        }
-      }
-      if (this.#renewalFailure && this.#renewalFailure.retryAt > this.#now()) {
-        throw new SupplierAdapterError(this.supplier.id, this.#renewalFailure.kind, "Saved login is paused", this.#renewalFailure.authIssue);
-      }
-      return await withEmersonLogin({ username: this.#username!, password: this.#password!, supplierId: this.supplier.id, observe },
-        this.#launchCartBrowser, async (header, page) => {
-          this.#cookieHeader = header;
-          this.#renewalFailure = undefined;
-          return testSignedInEmersonCart(page, capture, observe);
-        });
+      return await this.#withSessionRenewal(
+        cookie => testEmersonCart(cookie, this.#launchCartBrowser, capture, observe),
+        observe,
+        (_cookie, page) => testSignedInEmersonCart(page, capture, observe),
+      );
     } catch (error) {
+      if (error instanceof EmersonSessionExpiredError) return "auth_required";
       if (error instanceof SupplierAdapterError && (!this.#renewalFailure || this.#renewalFailure.retryAt <= this.#now())) this.#rememberRenewalFailure(error);
       const issue = authenticationIssue(error, "supplier_page_unavailable");
       if (issue === "mfa_required" || issue === "challenge_required" || issue === "credentials_rejected" || issue === "login_confirmation_missing") return issue;
@@ -1033,6 +1021,22 @@ export function createEmersonAccountVerifier(page: import("playwright").Page, su
   };
 }
 
+/** A visible profile control can render before the signed-in account details exist. */
+export async function waitForEmersonAccountHeader(page: import("playwright").Page, supplierId: string, deadline: number): Promise<boolean> {
+  const verify = createEmersonAccountVerifier(page, supplierId);
+  const profile = page.getByRole("button", { name: "Toggle profile account settings", exact: true });
+  for (;;) {
+    if (await verify()) return true;
+    if (requiresSignIn("", page.url()) || !(await profile.isVisible().catch(() => false))) return false;
+    const signIn = page.locator('a[href="/login"]').filter({ hasText: /^\s*Sign in\s*$/i }).first();
+    if (await signIn.isVisible().catch(() => false) || await page.locator('input[type="password"]').first().isVisible().catch(() => false)) return false;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    await new Promise(resolve => setTimeout(resolve, Math.min(250, remaining)));
+    if (Date.now() >= deadline) return false;
+  }
+}
+
 export async function readRenderedEmersonCatalog(
   catalogUrl: string,
   cookieHeader: string,
@@ -1067,7 +1071,7 @@ export async function readRenderedEmersonCatalog(
     phase = "existing_session_unverified";
     progress("account_observation");
 
-    const verifyAccount = createEmersonAccountVerifier(catalogPage, supplierId);
+    const headerDeadline = Date.now() + 30_000;
     if (!requiresSignIn("", catalogPage.url())) {
       await Promise.any([
         catalogPage.locator('[aria-label="Account Dropdown"]').first().waitFor({ state: "visible", timeout: 30_000 }),
@@ -1076,7 +1080,7 @@ export async function readRenderedEmersonCatalog(
         catalogPage.locator('input[type="password"]').first().waitFor({ state: "visible", timeout: 30_000 }),
       ]).catch(() => undefined);
     }
-    if (!(await verifyAccount())) {
+    if (!(await waitForEmersonAccountHeader(catalogPage, supplierId, headerDeadline))) {
       const pageText = await catalogPage.locator("body").innerText({ timeout: 2_000 }).catch(() => "");
       const passwordVisible = await catalogPage.locator('input[type="password"]').first().isVisible().catch(() => false);
       const challenge = await activeEmersonChallenge(catalogPage);

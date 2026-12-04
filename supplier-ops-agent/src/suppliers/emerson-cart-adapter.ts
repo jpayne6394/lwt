@@ -2,7 +2,7 @@ import type { Browser, Locator, Page } from "playwright";
 import { observeHeldSignIn, type ObserveSignIn } from "./emerson-session-view.ts";
 import { launchEmersonBrowserRuntime as launchSupplierBrowser } from "./browser-launcher.ts";
 import { cartPrepareReceipt, type SupplierCartPrepareCommand, type SupplierCartPrepareReceipt, type SupplierCartPrepareReason } from "./cart-preparation.ts";
-import { activeEmersonChallenge, createEmersonAccountVerifier, EmersonSessionExpiredError, emersonSessionCookies } from "./emerson-catalog-adapter.ts";
+import { activeEmersonChallenge, waitForEmersonAccountHeader, EmersonSessionExpiredError, emersonSessionCookies } from "./emerson-catalog-adapter.ts";
 import { SupplierAdapterError } from "./types.ts";
 
 const SUPPLIER = "emerson-ecologics";
@@ -276,12 +276,13 @@ async function openEmersonCartPage(page: Page, cartOnly: boolean, context = page
   if (response && [401, 403, 429].includes(response.status())) throw new CartStop("verification_required");
   if (response && !response.ok()) throw new Error("Emerson storefront unavailable");
   assertEmersonCartNavigation(page.url());
+  const headerDeadline = Date.now() + 20_000;
   await Promise.any([
     page.locator('[aria-label="Account Dropdown"]').first().waitFor({ state: "visible", timeout: 20_000 }),
     page.getByRole("button", { name: "Toggle profile account settings", exact: true }).waitFor({ state: "visible", timeout: 20_000 }),
     page.locator('a[href="/login"]').filter({ hasText: /^Sign in$/i }).first().waitFor({ state: "visible", timeout: 20_000 }),
   ]).catch(() => undefined);
-  if (!(await createEmersonAccountVerifier(page, SUPPLIER)())) {
+  if (!(await waitForEmersonAccountHeader(page, SUPPLIER, headerDeadline))) {
     if (/^\/login\/?$/.test(new URL(page.url()).pathname)
       || await page.locator('a[href="/login"]').filter({ hasText: /^Sign in$/i }).isVisible().catch(() => false)) throw new EmersonSessionExpiredError(SUPPLIER);
     throw new CartStop("auth_required");
@@ -290,6 +291,10 @@ async function openEmersonCartPage(page: Page, cartOnly: boolean, context = page
 }
 
 async function verifyEmptyEmersonCart(page: Page) {
+  // Account details and cart contents load independently on the same storefront.
+  await page.getByRole("button", { name: /^Cart\s*\(\d+\)$/ }).waitFor({ state: "visible", timeout: 20_000 })
+    .catch(() => { throw new CartStop("cart_not_verified"); });
+  await assertBuildPage(page);
   if (await page.getByRole("button", { name: /^Cart\s*\([1-9][0-9]*\)$/ }).isVisible().catch(() => false)) throw new CartStop("unexpected_existing_cart");
   const emptyCart = page.getByRole("button", { name: /^Cart\s*\(0\)$/ });
   if (!(await emptyCart.isVisible().catch(() => false))) throw new CartStop("cart_not_verified");
