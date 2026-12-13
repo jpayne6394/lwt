@@ -46,7 +46,7 @@ export class EmersonSessionExpiredError extends SupplierAdapterError {
 
 type ApolloState = Record<string, Record<string, unknown>>;
 
-const DEFAULT_CATALOG_URL = "https://emersonecologics.com/shop";
+export const DEFAULT_CATALOG_URL = "https://emersonecologics.com/shop";
 
 /**
  * Reuses a verified supplier session. An expired session can be renewed once
@@ -1037,6 +1037,35 @@ export async function waitForEmersonAccountHeader(page: import("playwright").Pag
   }
 }
 
+/** Both the cart and the inventory reader require the same account proof.
+ * Only an explicit sign-in prompt can trigger the existing one-time renewal. */
+export async function requireEmersonSession(page: import("playwright").Page, supplierId: string, timeout: number): Promise<void> {
+  const headerDeadline = Date.now() + timeout;
+  if (!requiresSignIn("", page.url())) {
+    await Promise.any([
+      page.locator('[aria-label="Account Dropdown"]').first().waitFor({ state: "visible", timeout }),
+      page.getByRole("button", { name: "Toggle profile account settings", exact: true }).waitFor({ state: "visible", timeout }),
+      page.locator('a[href="/login"]:visible').filter({ hasText: /^\s*Sign in\s*$/i }).first().waitFor({ state: "visible", timeout }),
+      page.locator('input[type="password"]').first().waitFor({ state: "visible", timeout }),
+    ]).catch(() => undefined);
+  }
+  if (!(await waitForEmersonAccountHeader(page, supplierId, headerDeadline))) {
+    const pageText = await page.locator("body").innerText({ timeout: 2_000 }).catch(() => "");
+    const passwordVisible = await page.locator('input[type="password"]').first().isVisible().catch(() => false);
+    const challenge = await activeEmersonChallenge(page);
+    if (challenge) throw new SupplierAdapterError(supplierId, challenge, "Emerson account verification is required");
+    let signInVisible = false;
+    for (const link of await page.locator('a[href="/login"]').all()) {
+      if (await link.isVisible().catch(() => false)
+        && /^\s*sign in\s*$/i.test(await link.innerText({ timeout: 2_000 }).catch(() => ""))) signInVisible = true;
+    }
+    if (passwordVisible || signInVisible || requiresSignIn(pageText, page.url())) {
+      throw new EmersonSessionExpiredError(supplierId);
+    }
+    throw new SupplierAdapterError(supplierId, "parse_failed", "Emerson account marker was not present", "existing_session_unverified");
+  }
+}
+
 export async function readRenderedEmersonCatalog(
   catalogUrl: string,
   cookieHeader: string,
@@ -1071,30 +1100,7 @@ export async function readRenderedEmersonCatalog(
     phase = "existing_session_unverified";
     progress("account_observation");
 
-    const headerDeadline = Date.now() + 30_000;
-    if (!requiresSignIn("", catalogPage.url())) {
-      await Promise.any([
-        catalogPage.locator('[aria-label="Account Dropdown"]').first().waitFor({ state: "visible", timeout: 30_000 }),
-        catalogPage.getByRole("button", { name: "Toggle profile account settings", exact: true }).waitFor({ state: "visible", timeout: 30_000 }),
-        catalogPage.locator('a[href="/login"]:visible').filter({ hasText: /^\s*Sign in\s*$/i }).first().waitFor({ state: "visible", timeout: 30_000 }),
-        catalogPage.locator('input[type="password"]').first().waitFor({ state: "visible", timeout: 30_000 }),
-      ]).catch(() => undefined);
-    }
-    if (!(await waitForEmersonAccountHeader(catalogPage, supplierId, headerDeadline))) {
-      const pageText = await catalogPage.locator("body").innerText({ timeout: 2_000 }).catch(() => "");
-      const passwordVisible = await catalogPage.locator('input[type="password"]').first().isVisible().catch(() => false);
-      const challenge = await activeEmersonChallenge(catalogPage);
-      if (challenge) throw new SupplierAdapterError(supplierId, challenge, "Emerson account verification is required");
-      let signInVisible = false;
-      for (const link of await catalogPage.locator('a[href="/login"]').all()) {
-        if (await link.isVisible().catch(() => false)
-          && /^\s*sign in\s*$/i.test(await link.innerText({ timeout: 2_000 }).catch(() => ""))) signInVisible = true;
-      }
-      if (passwordVisible || signInVisible || requiresSignIn(pageText, catalogPage.url())) {
-        throw new EmersonSessionExpiredError(supplierId);
-      }
-      throw new SupplierAdapterError(supplierId, "parse_failed", "Emerson account marker was not present", "existing_session_unverified");
-    }
+    await requireEmersonSession(catalogPage, supplierId, 30_000);
 
     const productLinks = catalogPage.locator('a[data-testid="go-to-pdp"]');
     progress("catalog_readback");

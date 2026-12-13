@@ -119,7 +119,7 @@ test("positive pre-mutation expiry can renew once, but challenge and unknown car
 });
 
 /** Unit-only deterministic DOM model of the observed controls; this is not live supplier evidence. */
-function providerHarness(options: { delayedProfile?: boolean; delayedCartCount?: boolean; signedInOrigin?: string; existingCart?: boolean; noEmptyProof?: boolean; wrongVariant?: boolean; shippingMismatch?: boolean;
+function providerHarness(options: { shopStatus?: number; passwordPrompt?: boolean; delayedProfile?: boolean; delayedCartCount?: boolean; signedInOrigin?: string; existingCart?: boolean; noEmptyProof?: boolean; wrongVariant?: boolean; shippingMismatch?: boolean;
   loseShippingOnReload?: boolean; addFailure?: boolean; challenge?: string; expired?: boolean; existingAddress?: boolean; missingRemove?: boolean } = {}) {
   const events: string[] = [];
   let profileReads = 0, profileMenuOpen = false, cartCountReady = !options.delayedCartCount;
@@ -131,7 +131,7 @@ function providerHarness(options: { delayedProfile?: boolean; delayedCartCount?:
   const matches = (name: string | RegExp | undefined, value: string) => name instanceof RegExp ? name.test(value) : name === value;
   const loc = (kind: string, index = 0): any => {
     const isVisible = () => {
-      if (kind === "account") return !options.expired && !options.delayedProfile;
+      if (kind === "account") return !options.expired && !options.passwordPrompt && !options.delayedProfile;
       if (kind === "profile") return !!options.delayedProfile;
       if (kind === "profile-link") return profileMenuOpen;
       if (kind === "cartbutton") return cartCountReady;
@@ -168,7 +168,7 @@ function providerHarness(options: { delayedProfile?: boolean; delayedCartCount?:
         if (kind === "ancestors") return [loc("card")];
         return [self];
       },
-      innerText: async () => kind === "profile" ? (++profileReads === 1 ? "undefined" : "Sample Account") : kind === "body" ? options.challenge ?? "Account catalog" : kind === "code" ? sku : kind === "stateoption" ? "Virginia"
+      innerText: async () => kind === "signin" ? "Sign in" : kind === "profile" ? (++profileReads === 1 ? "undefined" : "Sample Account") : kind === "body" ? options.challenge ?? "Account catalog" : kind === "code" ? sku : kind === "stateoption" ? "Virginia"
         : kind === "recipient" ? "Test Recipient" : kind === "address" ? `${options.shippingMismatch ? "2" : "1"} Example Street - Richmond, Virginia 23220` : "",
       getAttribute: async (attribute: string) => {
         if (kind === "searchlink") return "/products/detail/perfect-amino/DY0001";
@@ -248,16 +248,17 @@ function providerHarness(options: { delayedProfile?: boolean; delayedCartCount?:
       if (options.signedInOrigin) assert.equal(new URL(next).origin, options.signedInOrigin);
       url = next; popover = false;
       events.push(`navigate:${route()}`);
+      if (route() === "/shop" && options.shopStatus) return { status: () => options.shopStatus, ok: () => false };
       if (route() === "/checkout/shipping" && ++shippingVisits > 1 && options.loseShippingOnReload) selected = false;
     },
     url: () => url,
     locator: (selector: string) => {
       if (selector === 'a[href$="/DY0007"]') return loc("cartlink");
       if (selector === 'a[href="/account"]' || selector === 'a[href="/logout?scope=emerson-logout"]') return loc("profile-link");
-      if (selector === 'input[type="password"]') return loc("never");
+      if (selector === 'input[type="password"]') return loc(options.passwordPrompt ? "password" : "never");
       if (selector === "body") return loc("body");
       if (selector === '[aria-label="Account Dropdown"]') return loc("account");
-      if (selector === 'a[href="/login"]') return loc("signin");
+      if (selector === 'a[href="/login"]' || selector === 'a[href="/login"]:visible') return loc("signin");
       if (selector.startsWith("iframe")) return loc("frames");
       if (selector === 'a[data-testid="go-to-pdp"]') return loc("searchlink");
       if (selector === '[data-testid="aviary-columns"]') return loc("primary");
@@ -530,4 +531,41 @@ test("ordinary order preparation waits for the account and cart on the original 
   assert.equal(receipt.orderSubmitted, false);
   assert.equal(receipt.paymentSubmitted, false);
   assert.equal(harness.events.filter(event => event === "add:DY0007").length, 1);
+});
+
+test("a visible signed-out form on 401 renews once before any cart mutation", async () => {
+  const expired = providerHarness({ shopStatus: 401, passwordPrompt: true });
+  const fresh = providerHarness({ signedInOrigin: "https://emersonecologics.com" });
+  let renewals = 0;
+  const adapter = new EmersonCatalogSupplierAdapter(supplier, {
+    cookieHeader: "session=expired", username: "fixture", password: "fixture",
+    launchCartBrowserImpl: expired.launch,
+    authenticateSessionImpl: async (_input, usePage) => {
+      assert.equal(expired.events.at(-1), "closed");
+      assert.equal(++renewals, 1);
+      await usePage!("session=renewed", fresh.page as unknown as Page);
+      return "session=renewed";
+    },
+  });
+  assert.equal((await adapter.prepareCart(command)).status, "prepared");
+  assert.equal(renewals, 1);
+  assert.equal(expired.events.includes("add:DY0007"), false);
+  assert.equal(fresh.events.filter(event => event === "add:DY0007").length, 1);
+});
+
+test("a failed document alone, verification and rate limits never authorize sign-in or cart mutation", async () => {
+  for (const options of [{shopStatus:401}, {shopStatus:403, passwordPrompt:true}, {shopStatus:429, passwordPrompt:true},
+    {shopStatus:401, passwordPrompt:true, challenge:"Enter verification code"}]) {
+    let renewals = 0;
+    const harness = providerHarness(options);
+    const adapter = new EmersonCatalogSupplierAdapter(supplier, {
+      cookieHeader:"session=fixture", username:"fixture", password:"fixture", launchCartBrowserImpl:harness.launch,
+      authenticateSessionImpl: async () => { renewals++; return "session=unexpected"; },
+    });
+    const receipt = await adapter.prepareCart(command);
+    assert.equal(receipt.status, "blocked");
+    assert.equal(receipt.reason, options.challenge ? "two_factor_required" : options.shopStatus === 401 ? "auth_required" : "verification_required");
+    assert.equal(renewals, 0);
+    assert.equal(harness.events.includes("add:DY0007"), false);
+  }
 });

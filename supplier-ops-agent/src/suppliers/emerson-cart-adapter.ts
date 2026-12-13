@@ -2,11 +2,11 @@ import type { Browser, Locator, Page } from "playwright";
 import { observeHeldSignIn, type ObserveSignIn } from "./emerson-session-view.ts";
 import { launchEmersonBrowserRuntime as launchSupplierBrowser } from "./browser-launcher.ts";
 import { cartPrepareReceipt, type SupplierCartPrepareCommand, type SupplierCartPrepareReceipt, type SupplierCartPrepareReason } from "./cart-preparation.ts";
-import { activeEmersonChallenge, waitForEmersonAccountHeader, EmersonSessionExpiredError, emersonSessionCookies } from "./emerson-catalog-adapter.ts";
+import { activeEmersonChallenge, DEFAULT_CATALOG_URL, requireEmersonSession, EmersonSessionExpiredError, emersonSessionCookies } from "./emerson-catalog-adapter.ts";
 import { SupplierAdapterError } from "./types.ts";
 
 const SUPPLIER = "emerson-ecologics";
-const ORIGIN = "https://www.emersonecologics.com";
+const ORIGIN = new URL(DEFAULT_CATALOG_URL).origin;
 type CartItem = { supplierSku: string; quantity: number };
 class CartStop extends Error {
   readonly reason: SupplierCartPrepareReason;
@@ -32,7 +32,7 @@ export function emersonCartItemsMatch(actual: CartItem[], wanted: CartItem[]): b
 }
 
 /** Exact search may point to a parent product; its default SKU is never accepted as the requested variant. */
-async function openExactEmersonProduct(page: Page, item: SupplierCartPrepareCommand["items"][number]): Promise<Locator> {
+async function openExactEmersonProduct(page: Page, item: SupplierCartPrepareCommand["items"][number]): Promise<{ primary: Locator; readCode: () => Promise<string> }> {
   const search = new URL("/shop", page.url());
   search.searchParams.set("query", `"${item.supplierSku}"`);
   await navigate(page, search.toString());
@@ -70,6 +70,8 @@ async function openExactEmersonProduct(page: Page, item: SupplierCartPrepareComm
     await assertBuildPage(page);
     await packageButtons[0].click({ timeout: 5_000 });
     const option = page.getByRole("menuitemradio", { name: item.packageHint, exact: true });
+    // The package picker mounts asynchronously. Wait only for the exact requested option.
+    await option.waitFor({ state: "visible", timeout: 5_000 }).catch(() => undefined);
     if (await option.count() !== 1 || !(await visible(option))) throw new CartStop("variant_mismatch");
     await option.click({ timeout: 5_000 });
     // React updates the item code without changing the parent URL.
@@ -77,11 +79,11 @@ async function openExactEmersonProduct(page: Page, item: SupplierCartPrepareComm
       .waitFor({ state: "visible", timeout: 5_000 }).catch(() => undefined);
   }
   if (await readCode() !== item.supplierSku) throw new CartStop("variant_mismatch");
-  return primary;
+  return { primary, readCode };
 }
 
 async function addExactEmersonItem(page: Page, item: SupplierCartPrepareCommand["items"][number], expectedTotal: number, beforeMutation: () => void | Promise<void>) {
-  const primary = await openExactEmersonProduct(page, item);
+  const { primary, readCode } = await openExactEmersonProduct(page, item);
   const quantity = primary.getByRole("spinbutton", { name: "Quantity selector", exact: true });
   const field = primary.locator('input[data-testid="aviary-quantity-selector-input"]');
   if (await quantity.count() !== 1 || await field.count() !== 1) throw new CartStop("quantity_unavailable");
@@ -93,6 +95,17 @@ async function addExactEmersonItem(page: Page, item: SupplierCartPrepareCommand[
   if (Number(await field.inputValue()) !== item.quantity || Number(await quantity.getAttribute("aria-valuenow")) !== item.quantity) throw new CartStop("quantity_unavailable");
   const add = primary.getByRole("button", { name: "Add to cart", exact: true });
   if (!(await visible(add)) || !(await add.isEnabled().catch(() => false))) throw new CartStop("quantity_unavailable");
+  await assertBuildPage(page);
+  // A navigation or quantity change can re-render the variant or reveal a different cart.
+  await page.getByRole("button", { name: /^Cart\s*\(\d+\)$/ }).waitFor({ state: "visible", timeout: 10_000 })
+    .catch(() => { throw new CartStop("cart_not_verified"); });
+  const previousTotal = expectedTotal - item.quantity;
+  const expectedHeader = page.getByRole("button", { name: new RegExp(`^Cart\\s*\\(${previousTotal}\\)$`) });
+  if (!await visible(expectedHeader)) throw new CartStop("unexpected_existing_cart");
+  if (await readCode() !== item.supplierSku) throw new CartStop("variant_mismatch");
+  if (Number(await field.inputValue()) !== item.quantity || Number(await quantity.getAttribute("aria-valuenow")) !== item.quantity) {
+    throw new CartStop("quantity_unavailable");
+  }
   await assertBuildPage(page);
   await beforeMutation(); // Timeout after this point cannot safely be retried, even if the response was lost.
   await add.click({ timeout: 10_000, noWaitAfter: true });
@@ -272,21 +285,22 @@ async function openEmersonCartPage(page: Page, cartOnly: boolean, context = page
   page.setDefaultTimeout(5_000);
   const shop = new URL("/shop", origin).href;
   assertEmersonCartNavigation(shop);
-  const response = await page.goto(shop, { waitUntil: "commit", timeout: 45_000 });
-  if (response && [401, 403, 429].includes(response.status())) throw new CartStop("verification_required");
-  if (response && !response.ok()) throw new Error("Emerson storefront unavailable");
+  const response = await page.goto(shop, { waitUntil: "domcontentloaded", timeout: 45_000 });
+  if (response && [403, 429].includes(response.status())) throw new CartStop("verification_required");
+  if (response && !response.ok() && response.status() !== 401) throw new Error("Emerson storefront unavailable");
   assertEmersonCartNavigation(page.url());
-  const headerDeadline = Date.now() + 20_000;
-  await Promise.any([
-    page.locator('[aria-label="Account Dropdown"]').first().waitFor({ state: "visible", timeout: 20_000 }),
-    page.getByRole("button", { name: "Toggle profile account settings", exact: true }).waitFor({ state: "visible", timeout: 20_000 }),
-    page.locator('a[href="/login"]').filter({ hasText: /^Sign in$/i }).first().waitFor({ state: "visible", timeout: 20_000 }),
-  ]).catch(() => undefined);
-  if (!(await waitForEmersonAccountHeader(page, SUPPLIER, headerDeadline))) {
-    if (/^\/login\/?$/.test(new URL(page.url()).pathname)
-      || await page.locator('a[href="/login"]').filter({ hasText: /^Sign in$/i }).isVisible().catch(() => false)) throw new EmersonSessionExpiredError(SUPPLIER);
-    throw new CartStop("auth_required");
+  try {
+    await requireEmersonSession(page, SUPPLIER, 20_000);
+  } catch (error) {
+    if (error instanceof EmersonSessionExpiredError) throw error;
+    if (error instanceof SupplierAdapterError) {
+      if (error.kind === "two_factor_required" || error.kind === "verification_required") throw new CartStop(error.kind);
+      if (error.authIssue === "existing_session_unverified") throw new CartStop("auth_required");
+    }
+    throw error;
   }
+  // An HTTP failure alone cannot authorize a cart or a new sign-in.
+  if (response?.status() === 401) throw new CartStop("auth_required");
   return page;
 }
 

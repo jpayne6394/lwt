@@ -1,0 +1,144 @@
+// Offline provider contract exercise. Neither sign-in nor real supplier traffic is permitted.
+import assert from "node:assert/strict";
+import { chromium, type Browser } from "playwright";
+import { EmersonCatalogSupplierAdapter, readRenderedEmersonCatalog } from "../src/suppliers/emerson-catalog-adapter.ts";
+import type { SupplierCartPrepareCommand } from "../src/suppliers/cart-preparation.ts";
+
+const command: SupplierCartPrepareCommand = { protocolVersion:"supplier_cart_prepare_v1",
+  commandId:"79a6320b-cfc7-458b-ab07-e30805b960a2", draftId:"083632d2-92f4-4578-88ca-c3fc7b68e009",
+  fingerprint:"a".repeat(64), supplierKey:"emerson-ecologics",
+  items:[{supplierSku:"DY0007",quantity:2,packageHint:"300 tablets"}],
+  shipping:{name:"Test Person",firstName:"Test",lastName:"Person",company:"",address1:"1 Example Street",address2:"",
+    city:"Richmond",province:"Virginia",postalCode:"23220",country:"US"} };
+const supplier = { id:"emerson-ecologics",name:"Emerson Ecologics",mode:"website" as const,brands:[],notes:"" };
+const browser = await chromium.launch({executablePath:process.env.CHROMIUM_BIN,headless:true,
+  args:["--disable-background-networking","--host-resolver-rules=MAP * ~NOTFOUND"]});
+
+async function exercise(scenario:string, width:number) {
+  let adds=0, removes=0, renewals=0, shippingVisits=0, pages=0, wrong=false;
+  const denied:string[]=[];
+  const contexts: import("playwright").BrowserContext[]=[];
+  const open = async (inventory=false) => {
+    const context=await browser.newContext({offline:true,serviceWorkers:"block",viewport:{width,height:844}});
+    contexts.push(context);
+    const page=await context.newPage();
+    const first=++pages===1;
+    // Page routes take priority over the worker's context route. No passthrough.
+    await page.route("**/*",async route=>{
+      const url=new URL(route.request().url());
+      if(!["https://emersonecologics.com","https://www.emersonecologics.com"].includes(url.origin)
+          || route.request().method()!=="GET" || route.request().resourceType()!=="document"){
+        denied.push("unexpected request");return route.abort();
+      }
+      const html=(body:string,status=200)=>route.fulfill({status,contentType:"text/html",body:'<!doctype html><body>'+body+'</body>'});
+      if(inventory){
+        if(url.pathname!=="/shop" || url.searchParams.get("query")!=='"DY0007"') { denied.push("wrong inventory lookup");return route.abort(); }
+        return html('<button aria-label="Account Dropdown">Account</button><div aria-busy="false">'+
+          '<a aria-label="Example" data-testid="go-to-pdp" href="/products/detail/pack/DY0007">Example</a>'+
+          '<span data-testid="aviary-dropdown-button-base">300 tablets</span><button>Add to cart</button></div>');
+      }
+      const login='<input type="password">';
+      if(first && scenario==="expired")return html(login,401);
+      if(scenario==="challenge")return html(login+'Verify you are human',403);
+      if(scenario==="mfa")return html(login+'Enter verification code');
+      if(scenario==="occupied")return html('<button aria-label="Account Dropdown">Account</button><button>Cart (1)</button>');
+      const header='<button aria-label="Account Dropdown">Account</button><button id="cart" onclick="document.querySelector(\'aside\').hidden=false">Cart (0)</button><aside hidden><span>Your cart is empty</span></aside>';
+      if(url.pathname==="/shop"){
+        if(!url.search)return html(header);
+        return html(header+'<a data-testid="go-to-pdp" href="/products/detail/pack/DY0001">Example</a>');
+      }
+      if(url.pathname==="/products/detail/pack/DY0001"){
+        return html(header+`
+          <section data-testid="aviary-columns"><h1>Example</h1><p>Item Code</p><p id="sku">DY0001</p>
+          <button onclick="setTimeout(()=>pack.hidden=false,180)">150 tablets</button>
+          <button role="menuitemradio" hidden id="pack" onclick="sku.textContent='DY0007';this.hidden=true">300 tablets</button>
+          <input aria-label="Quantity selector" type="number" value="1" aria-valuenow="1"
+            data-testid="aviary-quantity-selector-input" oninput="this.setAttribute('aria-valuenow',this.value)"
+            onblur="${scenario==="reverted"?"sku.textContent='DY0001'":scenario==="changed"?"cart.textContent='Cart (1)'":""}">
+          <button onclick="const q=document.querySelector('input').value;
+            localStorage.units=q; console.log('add:'+sku.textContent+':'+q);
+            cart.textContent='Cart ('+q+')';view.hidden=false">Add to cart</button>
+          <a hidden id="view" href="/checkout">View cart</a></section>`);
+      }
+      if(url.pathname==="/checkout"){
+        return html(`<div data-e2e="line-wrapper"><a href="/products/detail/pack/DY0007">Example</a>
+          <input type="number" aria-label="Item quantity widget" data-e2e="product-quantity-input">
+          <button aria-label="Remove" onclick="localStorage.removeItem('units');this.parentElement.remove();console.log('removed')">Remove</button></div>
+          <script>const field=document.querySelector('input');field.value=localStorage.units;
+            field.setAttribute('aria-valuenow',field.value)</script>`);
+      }
+      if(url.pathname==="/checkout/shipping"){
+        shippingVisits++;
+        return html(`<label><input type="checkbox" id="billing" onchange="localStorage.separate='yes'">Shipping &amp; billing address are the same</label>
+          <button role="tab">Patient addresses</button>
+          <div id="panel-patient-addresses" role="tabpanel"><label><input type="radio" name="shipping" id="chosen" onchange="localStorage.chosen='yes'">
+          <address><h5>Test Person</h5><p>1 Example Street Richmond Virginia 23220</p></address></label></div>
+          <script>billing.checked=!localStorage.separate;chosen.checked=!!localStorage.chosen</script>`);
+      }
+      denied.push("unexpected document");return route.abort();
+    });
+    page.on("console",msg=>{
+      if(msg.text().startsWith("add:")){adds++;if(msg.text()!=="add:DY0007:"+(scenario==="cleanup"?"1":"2"))wrong=true;}
+      if(msg.text()==="removed")removes++;
+    });
+    return page;
+  };
+  let cookieReads=0;
+  const launch = async (inventory=false) => {
+    const page=await open(inventory);
+    const context=page.context();
+    return {newContext:async()=>({
+      addCookies: async (cookies: Parameters<typeof context.addCookies>[0]) => {
+        await context.addCookies(cookies);
+        const stored=await context.cookies("https://emersonecologics.com/shop");
+        assert.ok(stored.some(c=>c.name==="session" && c.value==="fixture"));
+        cookieReads++;
+      },
+      newPage:async()=>page,route:context.route.bind(context)}),
+      close:async()=>context.close()} as unknown as Browser;
+  };
+  const adapter = new EmersonCatalogSupplierAdapter(supplier,{cookieHeader:"session=fixture",username:"example",password:"example",
+    fetchImpl:async()=>new Response("<html></html>"),
+    renderCatalogImpl:(url,cookie,id)=>readRenderedEmersonCatalog(url,cookie,id,()=>launch(true)),
+    launchCartBrowserImpl:()=>launch(),
+    authenticateSessionImpl:async(_input,usePage)=>{
+      renewals++;
+      if(scenario!=="expired"||renewals>1)throw new Error("unexpected renewal");
+      assert.ok(usePage);
+      const page=await open();
+      await page.goto("https://emersonecologics.com/shop");
+      await usePage("session=renewed",page);
+      return "session=renewed";
+    }});
+  try{
+    if(scenario==="normal"){
+      const product=await adapter.lookupProduct("DY0007",{dryRun:true});
+      assert.equal(product?.stockStatus,"in_stock");
+      assert.equal(product?.sku,"DY0007");
+      assert.match(product!.title,/300 tablets/);
+    }
+    const result=scenario==="cleanup"?await adapter.testCart():await adapter.prepareCart(command);
+    const outcome=typeof result==="string"?result:result.reason??result.status;
+    const expected:Record<string,string>={cleanup:"passed",expired:"prepared",normal:"prepared",challenge:"verification_required",
+      mfa:"two_factor_required",occupied:"unexpected_existing_cart",changed:"unexpected_existing_cart",reverted:"variant_mismatch"};
+    console.log({scenario,width,outcome,renewals,adds,removes,shippingVisits,cookieReads});
+    assert.equal(cookieReads,scenario==="normal"?2:1);
+    assert.deepEqual(denied,[]);assert.equal(wrong,false);
+    assert.equal(outcome,expected[scenario]);
+    assert.equal(renewals,Number(scenario==="expired"));
+    assert.equal(adds,Number(["passed","prepared"].includes(outcome)));
+    assert.equal(removes,Number(outcome==="passed"));
+    assert.equal(shippingVisits,outcome==="prepared"?2:0);
+    if(typeof result!=="string"){
+      assert.equal(result.paymentSubmitted,false);assert.equal(result.orderSubmitted,false);
+      if(outcome==="prepared"){assert.equal(result.shippingMatches,true);assert.deepEqual(result.items,[{supplierSku:"DY0007",quantity:2}]);}
+    }
+  } finally {for(const context of contexts)await context.close();}
+}
+try{
+  let failures=0;
+  for(const width of [1440,390])for(const scenario of ["expired","normal","cleanup","occupied","reverted","changed","challenge","mfa"]){
+    try{await exercise(scenario,width);}catch(error){console.error(error);failures++;}
+  }
+  assert.equal(failures,0);
+}finally{await browser.close();}
