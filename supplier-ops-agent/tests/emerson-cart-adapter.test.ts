@@ -242,7 +242,7 @@ function providerHarness(options: { shopStatus?: number; passwordPrompt?: boolea
     return self;
   };
   const page = {
-    context: () => ({ route: async () => { events.push("guarded-account-page"); } }),
+    context: () => ({ cookies: async () => [], route: async () => { events.push("guarded-account-page"); } }),
     setDefaultTimeout: () => undefined,
     goto: async (next: string) => {
       if (options.signedInOrigin) assert.equal(new URL(next).origin, options.signedInOrigin);

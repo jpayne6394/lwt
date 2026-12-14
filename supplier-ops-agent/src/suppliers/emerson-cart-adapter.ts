@@ -1,5 +1,6 @@
 import type { Browser, Locator, Page } from "playwright";
-import { observeHeldSignIn, type ObserveSignIn } from "./emerson-session-view.ts";
+import type { BrowserSession } from "./emerson-session-memory.ts";
+import { observeHeldSignIn, type ObserveSignIn, type SessionNotice } from "./emerson-session-view.ts";
 import { launchEmersonBrowserRuntime as launchSupplierBrowser } from "./browser-launcher.ts";
 import { cartPrepareReceipt, type SupplierCartPrepareCommand, type SupplierCartPrepareReceipt, type SupplierCartPrepareReason } from "./cart-preparation.ts";
 import { activeEmersonChallenge, DEFAULT_CATALOG_URL, requireEmersonSession, EmersonSessionExpiredError, emersonSessionCookies } from "./emerson-catalog-adapter.ts";
@@ -10,7 +11,8 @@ const ORIGIN = new URL(DEFAULT_CATALOG_URL).origin;
 type CartItem = { supplierSku: string; quantity: number };
 class CartStop extends Error {
   readonly reason: SupplierCartPrepareReason;
-  constructor(reason: SupplierCartPrepareReason) { super(reason); this.reason = reason; }
+  readonly notice?: SessionNotice;
+  constructor(reason: SupplierCartPrepareReason, notice?: SessionNotice) { super(reason); this.reason = reason; this.notice = notice; }
 }
 const visible = (locator: Locator) => locator.isVisible().catch(() => false);
 
@@ -256,21 +258,22 @@ export async function readEmersonCartItems(page: Page): Promise<CartItem[]> {
   return items;
 }
 
-async function openEmersonCartBrowser(browser: Browser, cookie: string, cartOnly = false, observe?: ObserveSignIn): Promise<Page> {
+async function openEmersonCartBrowser(browser: Browser, cookie: string, cartOnly = false, observe?: ObserveSignIn, session?: BrowserSession): Promise<Page> {
   const context = await browser.newContext({ serviceWorkers: "block" });
-  await context.addCookies(emersonSessionCookies(cookie));
+  if (session) await session.restore(context);
+  else await context.addCookies(emersonSessionCookies(cookie));
   const page = await context.newPage();
-  return openEmersonCartPage(page, cartOnly, context, ORIGIN).catch(error => holdAccountCheck(page, error, observe));
+  return openEmersonCartPage(page, cartOnly, session, context, ORIGIN).catch(error => holdAccountCheck(page, error, observe));
 }
 
 async function holdAccountCheck(page: Page, error: unknown, observe?: ObserveSignIn): Promise<never> {
   if (observe && error instanceof CartStop && (error.reason === "two_factor_required" || error.reason === "verification_required")) {
-    await observeHeldSignIn(page, observe, error.reason === "two_factor_required" ? "code_requested" : "verification_unspecified").catch(() => undefined);
+    await observeHeldSignIn(page, observe, error.notice ?? (error.reason === "two_factor_required" ? "code_requested" : "human_check")).catch(() => undefined);
   }
   throw error;
 }
 
-async function openEmersonCartPage(page: Page, cartOnly: boolean, context = page.context(), origin = new URL(page.url()).origin) {
+async function openEmersonCartPage(page: Page, cartOnly: boolean, session?: BrowserSession, context = page.context(), origin = new URL(page.url()).origin) {
   await context.route("**/*", async (route) => {
     const request = route.request();
     if (request.isNavigationRequest() && request.frame().parentFrame() === null) {
@@ -286,7 +289,8 @@ async function openEmersonCartPage(page: Page, cartOnly: boolean, context = page
   const shop = new URL("/shop", origin).href;
   assertEmersonCartNavigation(shop);
   const response = await page.goto(shop, { waitUntil: "domcontentloaded", timeout: 45_000 });
-  if (response && [403, 429].includes(response.status())) throw new CartStop("verification_required");
+  if (response?.status() === 403) throw new CartStop("verification_required", "access_denied");
+  if (response?.status() === 429) throw new CartStop("verification_required", "too_many_attempts");
   if (response && !response.ok() && response.status() !== 401) throw new Error("Emerson storefront unavailable");
   assertEmersonCartNavigation(page.url());
   try {
@@ -301,6 +305,7 @@ async function openEmersonCartPage(page: Page, cartOnly: boolean, context = page
   }
   // An HTTP failure alone cannot authorize a cart or a new sign-in.
   if (response?.status() === 401) throw new CartStop("auth_required");
+  await session?.verified(page);
   return page;
 }
 
@@ -335,14 +340,14 @@ async function captureEmptyCartMessage(page: Page, capture: CaptureCartPhoto) {
 }
 
 /** Uses the normal product builder, then verifies and removes just the test line on View cart. */
-export async function testEmersonCart(cookie: string, launch = launchSupplierBrowser, capture?: CaptureCartPhoto, observe?: ObserveSignIn): Promise<CartTestStatus> {
+export async function testEmersonCart(cookie: string, launch = launchSupplierBrowser, capture?: CaptureCartPhoto, observe?: ObserveSignIn, session?: BrowserSession): Promise<CartTestStatus> {
   const browser = await launch();
-  try { return await runEmersonCartTest(() => openEmersonCartBrowser(browser, cookie, true, observe), capture); }
+  try { return await runEmersonCartTest(() => openEmersonCartBrowser(browser, cookie, true, observe, session), capture); }
   finally { await browser.close().catch(() => undefined); }
 }
 
-export function testSignedInEmersonCart(page: Page, capture?: CaptureCartPhoto, observe?: ObserveSignIn): Promise<CartTestStatus> {
-  return runEmersonCartTest(() => openEmersonCartPage(page, true).catch(error => holdAccountCheck(page, error, observe)), capture);
+export function testSignedInEmersonCart(page: Page, capture?: CaptureCartPhoto, observe?: ObserveSignIn, session?: BrowserSession): Promise<CartTestStatus> {
+  return runEmersonCartTest(() => openEmersonCartPage(page, true, session).catch(error => holdAccountCheck(page, error, observe)), capture);
 }
 
 async function runEmersonCartTest(openPage: () => Promise<Page>, capture?: CaptureCartPhoto): Promise<CartTestStatus> {
@@ -407,6 +412,7 @@ async function runEmersonCartTest(openPage: () => Promise<Page>, capture?: Captu
 export async function prepareEmersonCart(command: SupplierCartPrepareCommand, cookie: string, options: {
   launchBrowser?: () => Promise<Browser>;
   verifiedPage?: Page;
+  session?: BrowserSession;
 } = {}): Promise<SupplierCartPrepareReceipt> {
   if (command.supplierKey !== SUPPLIER) return cartPrepareReceipt(command, "blocked", "unsupported_supplier");
   if (command.shipping.country !== "US" || command.shipping.company.trim()) return cartPrepareReceipt(command, "blocked", "shipping_unavailable");
@@ -415,11 +421,11 @@ export async function prepareEmersonCart(command: SupplierCartPrepareCommand, co
   try {
     let page: Page;
     if (options.verifiedPage) {
-      page = await openEmersonCartPage(options.verifiedPage, false);
+      page = await openEmersonCartPage(options.verifiedPage, false, options.session);
     } else {
       try { browser = await (options.launchBrowser ?? launchSupplierBrowser)(); }
       catch { return cartPrepareReceipt(command, "blocked", "worker_unavailable"); }
-      page = await openEmersonCartBrowser(browser, cookie);
+      page = await openEmersonCartBrowser(browser, cookie, false, undefined, options.session);
     }
     await verifyEmptyEmersonCart(page);
     const added: CartItem[] = [];

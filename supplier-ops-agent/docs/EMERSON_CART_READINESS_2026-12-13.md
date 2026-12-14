@@ -37,3 +37,27 @@ A separate loopback check used the existing Synapse dispatcher at e0e1b476657347
 ## Live acceptance still required
 
 After authorized rollout of the worker to a reviewed environment, an LWT integration manager can run Check Emerson connection under Orders → Batch supplier orders. Complete any required verification on the worker. With separate approval, confirm the account cart starts empty and run the controlled one-item add/remove check for the exact code. Verify the final empty cart independently. Stop for reconciliation if any step is uncertain. Recheck draft eligibility before any real preparation. Checkout stays manual.
+
+## December 14 · Carry verified session changes from inventory to cart
+
+1. LWT Orders staff prepare a reviewed Emerson draft. An integration manager checks the worker.
+2. Confirm the exact cart or stop with the supplier's reason.
+3. In /app/orders/vendor-purchasing use Check Emerson connection, then the authorized one-item test. Normal preparation stays on the saved draft.
+4. Distinguish catalog access from a verified account, and show an explicit denial or throttling on the existing check.
+5. Session state stays in the worker process. Do not publish form contents, credentials, cart data or recipient details.
+6. Keep the existing organization, grants, roles, order check, empty-cart proof, package checks, manual checkout and mutation safeguards.
+7. Return the result to the same Orders screen. Uncertain changes need reconciliation before retry.
+8. Reuse only Emerson session changes from verified account pages. A blocked or stale response cannot replace them. Stop on challenges.
+9. P3PO can relay the existing single-use request. It cannot sign in for an operator or approve a purchase.
+10. Compare synthetic inventory-first rotation and refusal scenarios against 47d7c23. Verify the one-item cleanup and normal preparation on both viewport sizes. Only live supplier evidence can confirm the production cause.
+
+### Reproduction and checks
+
+- Baseline 47d7c23bfc21fe24ec6aa60b461ad356c5d4a3aa. A successful inventory lookup received an updated synthetic session on the authenticated browser page. The next cart kept using the previous value. The regular preparation and controlled add/remove test both stopped on desktop and phone (four failures). This reproduces one cause of the symptom. The historical live result gave no specific cause.
+- The patched adapter keeps verified session changes within that worker process. It accepts only existing cookie names in scope for the two Emerson shop addresses. It keeps host, path and expiry restrictions, rejects stale updates and checks the account page again before cart work. No durable credentials or new browser controls were added. A restart still requires a valid configured session or ordinary sign-in.
+- An exact item can also be returned by the catalog response without browser proof. The offline browser now tests this case with a denied, throttled or unauthorized account. HTTP 403 and 429 produce distinct closed notices on the existing Synapse sign-in panel. HTTP 401 alone cannot count as an authenticated session. No login or cart changes occur for those cases.
+- `npm run check` passed all 268 tests. The focused TypeScript check passed. The separate repository-wide TypeScript check has the same 16 diagnostics as the baseline.
+- `node --experimental-strip-types scripts/check-emerson-cart-offline.ts` passed 26 scenarios (13 each at 1440 and 390 pixels). Both inventory-first changes reached the correct DY0007 package without a new login. The controlled test added and removed exactly one. The ordinary fixture prepared two and verified the shipping selection after reload.
+- Repeated all 26 scenarios through local Synapse and P3PO code with synthetic permission, order and supplier data. One-item tests exercised the Orders route with a signed ticket. Normal preparations exercised the dispatcher and one-use grant. Duplicate tickets did not repeat the operation. The two refusal categories survived the gateway and Synapse parser.
+
+For live acceptance, first check the saved inventory session. On an explicit refusal, throttling, or a still-open challenge, stop. Do not infer cart readiness from product visibility. Run the single-item test only with a confirmed account, eligible order and separate authorization. No supplier purchase or payment is included.

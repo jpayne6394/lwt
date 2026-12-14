@@ -15,6 +15,10 @@ const browser = await chromium.launch({executablePath:process.env.CHROMIUM_BIN,h
   args:["--disable-background-networking","--host-resolver-rules=MAP * ~NOTFOUND"]});
 
 async function exercise(scenario:string, width:number) {
+  const rotate=scenario==="rotation" || scenario==="rotateCleanup";
+  const cleanup=scenario==="cleanup" || scenario==="rotateCleanup";
+  const inventoryFirst=scenario==="normal" || rotate;
+  const refused: Record<string,number>={denied:403,limited:429,unauthorized:401};
   let adds=0, removes=0, renewals=0, shippingVisits=0, pages=0, wrong=false;
   const denied:string[]=[];
   const contexts: import("playwright").BrowserContext[]=[];
@@ -31,11 +35,20 @@ async function exercise(scenario:string, width:number) {
         denied.push("unexpected request");return route.abort();
       }
       const html=(body:string,status=200)=>route.fulfill({status,contentType:"text/html",body:'<!doctype html><body>'+body+'</body>'});
+      if(refused[scenario]){
+        await context.addCookies([{url:url.origin+"/",name:"session",value:"invalid"}]);
+        return html('<button aria-label="Account Dropdown">Account</button>',refused[scenario]);
+      }
       if(inventory){
         if(url.pathname!=="/shop" || url.searchParams.get("query")!=='"DY0007"') { denied.push("wrong inventory lookup");return route.abort(); }
+        if(rotate) await context.addCookies([{url:url.origin+"/",name:"session",value:"updated",httpOnly:true,secure:true}]);
         return html('<button aria-label="Account Dropdown">Account</button><div aria-busy="false">'+
           '<a aria-label="Example" data-testid="go-to-pdp" href="/products/detail/pack/DY0007">Example</a>'+
           '<span data-testid="aviary-dropdown-button-base">300 tablets</span><button>Add to cart</button></div>');
+      }
+      if(rotate && url.pathname==="/shop" && !url.search) {
+        const cookies=await context.cookies(url.href);
+        if(!cookies.some(c=>c.name==="session" && c.value==="updated")) return html("Access denied",403);
       }
       const login='<input type="password">';
       if(first && scenario==="expired")return html(login,401);
@@ -78,7 +91,7 @@ async function exercise(scenario:string, width:number) {
       denied.push("unexpected document");return route.abort();
     });
     page.on("console",msg=>{
-      if(msg.text().startsWith("add:")){adds++;if(msg.text()!=="add:DY0007:"+(scenario==="cleanup"?"1":"2"))wrong=true;}
+      if(msg.text().startsWith("add:")){adds++;if(msg.text()!=="add:DY0007:"+(cleanup?"1":"2"))wrong=true;}
       if(msg.text()==="removed")removes++;
     });
     return page;
@@ -91,15 +104,24 @@ async function exercise(scenario:string, width:number) {
       addCookies: async (cookies: Parameters<typeof context.addCookies>[0]) => {
         await context.addCookies(cookies);
         const stored=await context.cookies("https://emersonecologics.com/shop");
-        assert.ok(stored.some(c=>c.name==="session" && c.value==="fixture"));
+        assert.ok(stored.some(c=>c.name==="session" && c.value===(rotate&&!inventory?"updated":"fixture")));
         cookieReads++;
       },
       newPage:async()=>page,route:context.route.bind(context)}),
       close:async()=>context.close()} as unknown as Browser;
   };
   const adapter = new EmersonCatalogSupplierAdapter(supplier,{cookieHeader:"session=fixture",username:"example",password:"example",
-    fetchImpl:async()=>new Response("<html></html>"),
-    renderCatalogImpl:(url,cookie,id)=>readRenderedEmersonCatalog(url,cookie,id,()=>launch(true)),
+    fetchImpl:async()=>{
+      if(!refused[scenario])return new Response("<html></html>");
+      const catalog={
+        "Product:p":{__typename:"Product",id:"p",name:"Example",brand:{__ref:"Brand:b"},availableOrMasterVariant:{__ref:"Variant:v"}},
+        "Brand:b":{__typename:"Brand",name:"Example"},
+        "Variant:v":{__typename:"Variant",sku:"DY0007",name:"Example 300 tablets",inStock:true,quantityAvailable:3,price:5}
+      };
+      const state=Buffer.from(encodeURIComponent(JSON.stringify(catalog))).toString("base64");
+      return new Response('<meta name="apollo-state" content="'+state+'"/>');
+    },
+    renderCatalogImpl:(url,cookie,id,observe,session)=>readRenderedEmersonCatalog(url,cookie,id,()=>launch(true),observe,session),
     launchCartBrowserImpl:()=>launch(),
     authenticateSessionImpl:async(_input,usePage)=>{
       renewals++;
@@ -111,18 +133,35 @@ async function exercise(scenario:string, width:number) {
       return "session=renewed";
     }});
   try{
-    if(scenario==="normal"){
+    if(refused[scenario]){
+      const result=await adapter.lookupProduct("DY0007",{dryRun:true});
+      assert.equal(result?.stockStatus,"in_stock");
+      assert.equal(cookieReads,0);
+      const notices:string[]=[];
+      const observe=(event:{notice:string;open:boolean})=>notices.push(event.notice+":"+event.open);
+      const account=await adapter.inspectSavedSession(observe);
+      const cart=await adapter.testCart(undefined,observe);
+      assert.equal(account,scenario==="unauthorized"?"saved_session_unconfirmed":"challenge_required");
+      assert.equal(cart,scenario==="unauthorized"?"auth_required":"challenge_required");
+      const reason=scenario==="limited"?"too_many_attempts:false":"access_denied:false";
+      assert.deepEqual(notices,scenario==="unauthorized"?[]:[reason,reason]);
+      assert.equal(cookieReads,2);
+      assert.deepEqual([renewals,adds,removes,shippingVisits,denied.length],[0,0,0,0,0]);
+      console.log({scenario,width,account,cart,notices,adds,renewals});
+      return;
+    }
+    if(inventoryFirst){
       const product=await adapter.lookupProduct("DY0007",{dryRun:true});
       assert.equal(product?.stockStatus,"in_stock");
       assert.equal(product?.sku,"DY0007");
       assert.match(product!.title,/300 tablets/);
     }
-    const result=scenario==="cleanup"?await adapter.testCart():await adapter.prepareCart(command);
+    const result=cleanup?await adapter.testCart():await adapter.prepareCart(command);
     const outcome=typeof result==="string"?result:result.reason??result.status;
-    const expected:Record<string,string>={cleanup:"passed",expired:"prepared",normal:"prepared",challenge:"verification_required",
+    const expected:Record<string,string>={rotation:"prepared",rotateCleanup:"passed",cleanup:"passed",expired:"prepared",normal:"prepared",challenge:"verification_required",
       mfa:"two_factor_required",occupied:"unexpected_existing_cart",changed:"unexpected_existing_cart",reverted:"variant_mismatch"};
     console.log({scenario,width,outcome,renewals,adds,removes,shippingVisits,cookieReads});
-    assert.equal(cookieReads,scenario==="normal"?2:1);
+    assert.equal(cookieReads,inventoryFirst?2:1);
     assert.deepEqual(denied,[]);assert.equal(wrong,false);
     assert.equal(outcome,expected[scenario]);
     assert.equal(renewals,Number(scenario==="expired"));
@@ -137,7 +176,7 @@ async function exercise(scenario:string, width:number) {
 }
 try{
   let failures=0;
-  for(const width of [1440,390])for(const scenario of ["expired","normal","cleanup","occupied","reverted","changed","challenge","mfa"]){
+  for(const width of [1440,390])for(const scenario of ["denied","limited","unauthorized","rotation","rotateCleanup","expired","normal","cleanup","occupied","reverted","changed","challenge","mfa"]){
     try{await exercise(scenario,width);}catch(error){console.error(error);failures++;}
   }
   assert.equal(failures,0);
