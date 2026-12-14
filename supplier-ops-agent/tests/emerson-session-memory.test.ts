@@ -56,3 +56,25 @@ test("a late browser cannot undo another renewal or transfer a session to anothe
   await capture;
   assert.equal(memory.header(), "session=newer");
 });
+
+test("only unchanged bootstrap copies yield to a domain rotation, even on a later visit", async () => {
+  const memory = new EmersonSessionMemory(seed);
+  const copies = ["emersonecologics.com","www.emersonecologics.com"].map(domain =>
+    cookie("initial", {domain, httpOnly:false, sameSite:"Lax"}));
+  await memory.browser().verified(page(copies));
+  const rotated = cookie("new", {domain:".emersonecologics.com"});
+  await memory.browser().verified(page([...copies, rotated]));
+  assert.equal(memory.header(), "session=new");
+  assert.equal(memory.header(www), "session=new");
+  const distinct = cookie("own", {domain:"www.emersonecologics.com"});
+  await memory.browser().verified(page([rotated, distinct]));
+  assert.equal(memory.header(), "session=new");
+  assert.equal(memory.header(www), "session=new; session=own");
+});
+
+test("fresh sign-in preserves actual host-only scope even when the login header lacked it", async () => {
+  const memory = new EmersonSessionMemory();
+  await memory.browser(seed).verified(page([cookie("initial", {domain:"www.emersonecologics.com"})],www));
+  assert.equal(memory.header(), "");
+  assert.equal(memory.header(www), seed);
+});

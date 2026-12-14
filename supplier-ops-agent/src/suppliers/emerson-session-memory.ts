@@ -32,6 +32,7 @@ function inScope(cookie: Cookie, url: URL) {
 export class EmersonSessionMemory {
   #seed?: string;
   #cookies?: Cookie[];
+  #initialCopies = new Set<Cookie>();
   #version = 0;
 
   constructor(header?: string) { this.#seed = header; }
@@ -49,6 +50,7 @@ export class EmersonSessionMemory {
   reset(header: string) {
     this.#seed = header;
     this.#cookies = undefined;
+    this.#initialCopies.clear();
     this.#version++;
   }
 
@@ -71,12 +73,29 @@ export class EmersonSessionMemory {
         if (version !== this.#version || verifiedUrl !== page.url()) return;
         // Only follow existing sign-in names. Never adopt unrelated browser
         // storage, third-party cookies or a new cart/shipping identifier.
-        const next = cookies.filter(c => names.has(c.name) && !c.partitionKey && current(c)
+        const scoped = cookies.filter(c => names.has(c.name) && !c.partitionKey && current(c)
           && ["emersonecologics.com", "www.emersonecologics.com"].includes(c.domain.replace(/^\./, ""))
           && c.path.startsWith("/") && shopUrls.some(url => inScope(c, new URL(url)))
           && c.value && !/[;\r\n]/.test(c.value));
+        // A configured header starts as two host-only copies. Chromium
+        // keeps those when the supplier sets a domain cookie with the same
+        // name. Retire only unchanged copies that we introduced ourselves.
+        const initial = new Set<Cookie>();
+        const next = scoped.filter(c => {
+          if (loginHeader || c.domain.startsWith(".") || c.path !== "/" || c.httpOnly ||
+              !c.secure || c.expires !== -1 || c.sameSite !== "Lax") return true;
+          const unchanged = this.#seed
+            ? source.some(s => s.name === c.name && s.value === c.value)
+            : [...this.#initialCopies].some(s => s.name === c.name && s.value === c.value && s.domain === c.domain);
+          if (!unchanged) return true;
+          if (scoped.some(other => other.name === c.name && other.path === c.path &&
+              other.domain.startsWith(".") && inScope(other, new URL("https://" + c.domain + "/shop")))) return false;
+          initial.add(c);
+          return true;
+        });
         if (next.reduce((size, c) => size + c.name.length + c.value.length + 3, 0) > 64_000) return;
         this.#seed = undefined;
+        this.#initialCopies = initial;
         this.#cookies = next;
         this.#version++;
       },

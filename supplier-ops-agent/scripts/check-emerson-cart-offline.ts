@@ -15,7 +15,7 @@ const browser = await chromium.launch({executablePath:process.env.CHROMIUM_BIN,h
   args:["--disable-background-networking","--host-resolver-rules=MAP * ~NOTFOUND"]});
 
 async function exercise(scenario:string, width:number) {
-  const rotate=scenario==="rotation" || scenario==="rotateCleanup";
+  const rotate=scenario==="rotation" || scenario==="rotateCleanup" || scenario==="domainRotation";
   const cleanup=scenario==="cleanup" || scenario==="rotateCleanup";
   const inventoryFirst=scenario==="normal" || rotate;
   const refused: Record<string,number>={denied:403,limited:429,unauthorized:401};
@@ -41,7 +41,8 @@ async function exercise(scenario:string, width:number) {
       }
       if(inventory){
         if(url.pathname!=="/shop" || url.searchParams.get("query")!=='"DY0007"') { denied.push("wrong inventory lookup");return route.abort(); }
-        if(rotate) await context.addCookies([{url:url.origin+"/",name:"session",value:"updated",httpOnly:true,secure:true}]);
+        if(scenario==="domainRotation") await context.addCookies([{domain:".emersonecologics.com",path:"/",name:"session",value:"updated",httpOnly:true,secure:true}]);
+        else if(rotate) await context.addCookies([{url:url.origin+"/",name:"session",value:"updated",httpOnly:true,secure:true}]);
         return html('<button aria-label="Account Dropdown">Account</button><div aria-busy="false">'+
           '<a aria-label="Example" data-testid="go-to-pdp" href="/products/detail/pack/DY0007">Example</a>'+
           '<span data-testid="aviary-dropdown-button-base">300 tablets</span><button>Add to cart</button></div>');
@@ -104,7 +105,7 @@ async function exercise(scenario:string, width:number) {
       addCookies: async (cookies: Parameters<typeof context.addCookies>[0]) => {
         await context.addCookies(cookies);
         const stored=await context.cookies("https://emersonecologics.com/shop");
-        assert.ok(stored.some(c=>c.name==="session" && c.value===(rotate&&!inventory?"updated":"fixture")));
+        assert.deepEqual(stored.filter(c=>c.name==="session").map(c=>c.value), [rotate&&!inventory?"updated":"fixture"]);
         cookieReads++;
       },
       newPage:async()=>page,route:context.route.bind(context)}),
@@ -158,7 +159,7 @@ async function exercise(scenario:string, width:number) {
     }
     const result=cleanup?await adapter.testCart():await adapter.prepareCart(command);
     const outcome=typeof result==="string"?result:result.reason??result.status;
-    const expected:Record<string,string>={rotation:"prepared",rotateCleanup:"passed",cleanup:"passed",expired:"prepared",normal:"prepared",challenge:"verification_required",
+    const expected:Record<string,string>={domainRotation:"prepared",rotation:"prepared",rotateCleanup:"passed",cleanup:"passed",expired:"prepared",normal:"prepared",challenge:"verification_required",
       mfa:"two_factor_required",occupied:"unexpected_existing_cart",changed:"unexpected_existing_cart",reverted:"variant_mismatch"};
     console.log({scenario,width,outcome,renewals,adds,removes,shippingVisits,cookieReads});
     assert.equal(cookieReads,inventoryFirst?2:1);
@@ -176,7 +177,7 @@ async function exercise(scenario:string, width:number) {
 }
 try{
   let failures=0;
-  for(const width of [1440,390])for(const scenario of ["denied","limited","unauthorized","rotation","rotateCleanup","expired","normal","cleanup","occupied","reverted","changed","challenge","mfa"]){
+  for(const width of [1440,390])for(const scenario of ["domainRotation","denied","limited","unauthorized","rotation","rotateCleanup","expired","normal","cleanup","occupied","reverted","changed","challenge","mfa"]){
     try{await exercise(scenario,width);}catch(error){console.error(error);failures++;}
   }
   assert.equal(failures,0);
