@@ -95,8 +95,20 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     this.#renderCatalog = config.renderCatalogImpl ?? ((url, cookie, supplier, observe, session) => readRenderedEmersonCatalog(url, cookie, supplier, launchSupplierBrowser, observe, session));
     this.#prepareCart = config.prepareCartImpl ?? (async (command, cookie, verifiedPage) => {
       const { prepareEmersonCart } = await import("./emerson-cart-adapter.ts");
-      return prepareEmersonCart(command, cookie, { verifiedPage, launchBrowser: this.#launchCartBrowser, session: this.#session.browser() });
+      return prepareEmersonCart(command, cookie, { verifiedPage, launchBrowser: this.#launchCartBrowser, session: this.#cartSession() });
     });
+  }
+
+  // The original inventory integration chose the storefront. Use that single
+  // configured origin for new sessions, never switch origins after a refusal.
+  #storefront(): string {
+    const entry = this.#catalogUrls[0];
+    assertSafeEmersonUrl(entry, this.supplier.id);
+    return new URL("/shop", entry).href;
+  }
+
+  #cartSession(): BrowserSession {
+    return { ...this.#session.browser(), storefront: this.#storefront() };
   }
 
   async prepareCart(command: SupplierCartPrepareCommand): Promise<SupplierCartPrepareReceipt> {
@@ -124,7 +136,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     const { testEmersonCart, testSignedInEmersonCart } = await import("./emerson-cart-adapter.ts");
     try {
       return await this.#withSessionRenewal(
-        cookie => testEmersonCart(cookie, this.#launchCartBrowser, capture, observe, this.#session.browser()),
+        cookie => testEmersonCart(cookie, this.#launchCartBrowser, capture, observe, this.#cartSession()),
         observe,
         (_cookie, page) => testSignedInEmersonCart(page, capture, observe, this.#session.browser()),
       );
@@ -250,7 +262,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     if (!/^[A-Za-z0-9][A-Za-z0-9._:/+ -]{0,119}$/.test(wanted)) {
       throw new SupplierAdapterError(this.supplier.id, "parse_failed", "Emerson supplier SKU is invalid");
     }
-    const url = new URL(DEFAULT_CATALOG_URL);
+    const url = new URL(this.#storefront());
     url.searchParams.set("query", `"${wanted}"`);
     const match = (await this.#readCatalogRecords(url.toString(), wanted))
       .find((record) => cleanString(record.sku).toUpperCase() === wanted.toUpperCase());
@@ -334,7 +346,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     // while inventory is renewing. Join that attempt, including its refusal.
     const pending = this.#refreshPending;
     if (!pending && this.#session.available) {
-      try { return await read(this.#session.header()); }
+      try { return await read(this.#session.header(this.#storefront())); }
       catch (error) {
         if (!(error instanceof EmersonSessionExpiredError) || !this.#canAuthenticate()) throw error;
       }
@@ -352,7 +364,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     }
     try {
       if (pageResult && "error" in pageResult) throw pageResult.error;
-      return pageResult ? pageResult.value : await read(this.#session.header());
+      return pageResult ? pageResult.value : await read(this.#session.header(this.#storefront()));
     } catch (error) {
       const freshError = freshSessionError(this.supplier.id, error);
       this.#rememberRenewalFailure(freshError);
@@ -1153,6 +1165,24 @@ export async function readRenderedEmersonCatalog(
       }
       await session.verified(catalogPage);
     }
+    const search = new URL(catalogUrl);
+    if (session && search.pathname === "/shop" && search.searchParams.get("query") === '"DY0007"'
+        && records.length === 1 && records[0].sku === "DY0001" && await productLinks.count() === 1) {
+      const href = await productLinks.first().getAttribute("href");
+      if (!href) return { responseUrl: catalogPage.url(), records: [] };
+      const { readEmersonPackStock } = await import("./emerson-cart-adapter.ts");
+      const pack = await readEmersonPackStock(catalogPage, href, "DY0007");
+      if (pack && !(await createEmersonAccountVerifier(catalogPage, supplierId)())) {
+        throw new SupplierAdapterError(supplierId, "parse_failed", "Emerson account unconfirmed for package", "existing_session_unverified");
+      }
+      // Cite the exact-code search. The parent detail URL opens the wrong pack.
+      if (pack) {
+        const evidence = new URL("/shop", accountUrl);
+        evidence.searchParams.set("query", search.searchParams.get("query")!);
+        pack.url = evidence.href;
+      }
+      return { responseUrl: catalogPage.url(), records: pack ? [pack] : [] };
+    }
     return { responseUrl: catalogPage.url(), records };
   } catch (error) {
     failed = true;
@@ -1199,8 +1229,9 @@ export function renderedEmersonRecords(links: Element[]): Record<string, unknown
       sku,
       cost: prices.at(-1),
       ...(recommended ? { msrp: recommended[1] } : {}),
-      available: addButton ? !addButton.disabled : undefined,
-      url: new URL(href, "https://emersonecologics.com").toString(),
+      available: /\b(?:out of stock|sold out|back[ -]?order(?:ed)?)\b/i.test(card.innerText) ? false
+        : addButton && !addButton.disabled && addButton.getAttribute("aria-disabled") !== "true" ? true : undefined,
+      url: new URL(href, link.baseURI || "https://emersonecologics.com").toString(),
       image,
     }];
   });
@@ -1243,7 +1274,7 @@ export function assertSafeEmersonUrl(value: string, supplierId: string): void {
   } catch {
     throw new SupplierAdapterError(supplierId, "not_configured", "Emerson catalog URL is invalid");
   }
-  if (url.protocol !== "https:" || Boolean(url.username || url.password)
+  if (url.protocol !== "https:" || url.port || Boolean(url.username || url.password)
     || !["emersonecologics.com", "www.emersonecologics.com"].includes(url.hostname.toLowerCase())
     || /\/(?:cart|checkout|orders?|payment)(?:\/|$)/i.test(url.pathname)) {
     throw new SupplierAdapterError(

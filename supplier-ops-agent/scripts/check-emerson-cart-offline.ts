@@ -16,11 +16,15 @@ const browser = await chromium.launch({executablePath:process.env.CHROMIUM_BIN,h
   args:["--disable-background-networking","--host-resolver-rules=MAP * ~NOTFOUND"]});
 
 async function exercise(scenario:string, width:number) {
+  const configured=scenario==="oldEntry";
+  const parent=scenario.startsWith("parent");
+  const origin=configured?"https://www.emersonecologics.com":"https://emersonecologics.com";
+  const seenOrigins=new Set<string>();
   const overlap=scenario==="lateRotation";
   const lateGrid=overlap || scenario==="lateChallenge";
   const rotate=overlap || scenario==="rotation" || scenario==="rotateCleanup" || scenario==="domainRotation";
   const cleanup=scenario==="cleanup" || scenario==="rotateCleanup";
-  const inventoryFirst=scenario==="normal" || rotate || scenario==="initialLink";
+  const inventoryFirst=configured || scenario==="parentVariant" || scenario==="normal" || rotate || scenario==="initialLink";
   let inventoryStarted!:()=>void;
   const started = new Promise<void>(resolve=>{inventoryStarted=resolve;});
   const refused: Record<string,number>={denied:403,limited:429,unauthorized:401};
@@ -38,6 +42,7 @@ async function exercise(scenario:string, width:number) {
     // Page routes take priority over the worker's context route. No passthrough.
     await page.route("**/*",async route=>{
       const url=new URL(route.request().url());
+      seenOrigins.add(url.origin);
       if(!["https://emersonecologics.com","https://www.emersonecologics.com"].includes(url.origin)
           || route.request().method()!=="GET" || route.request().resourceType()!=="document"){
         denied.push("unexpected request");return route.abort();
@@ -47,9 +52,22 @@ async function exercise(scenario:string, width:number) {
         await context.addCookies([{url:url.origin+"/",name:"session",value:"invalid"}]);
         return html('<button aria-label="Account Dropdown">Account</button>',refused[scenario]);
       }
+      if(inventory && parent && url.pathname==="/products/detail/pack/DY0001"){
+        if(scenario==="parentBlocked")return html("Access denied",403);
+        return html(`<button aria-label="Account Dropdown">Account</button>
+          <section data-testid="aviary-columns"><h1>Example</h1><p>Item Code</p><p id="sku">DY0001</p>
+          <button id="size" onclick="pack.hidden=false">150 tablets</button>
+          <button role="menuitemradio" hidden id="pack" onclick="sku.textContent='${scenario==="parentChanged"?"DY0009":"DY0007"}';size.textContent='300 tablets';this.hidden=true">300 tablets</button>
+          <button ${scenario==="parentDisabled"?"disabled":""} onclick="console.log('add:forbidden')">Add to cart</button>
+        </section>`);
+      }
       if(inventory){
         if(url.pathname!=="/shop" || url.searchParams.get("query")!=='"DY0007"') { denied.push("wrong inventory lookup");return route.abort(); }
         inventoryStarted();
+        if(parent)return html('<button aria-label="Account Dropdown">Account</button><div aria-busy="false">'+
+          '<a aria-label="Example" data-testid="go-to-pdp" href="/products/detail/pack/DY0001">Example</a>'+
+          '<span data-testid="aviary-dropdown-button-base">150 tablets</span><button>Add to cart</button></div>');
+        if(configured)await context.addCookies([{url:origin+"/",name:"session",value:"updated",httpOnly:true,secure:true}]);
         if(lateGrid) return html(`<button aria-label="Account Dropdown">Account</button>
           <div id="grid" hidden aria-busy="false"><a aria-label="Example" data-testid="go-to-pdp"
            href="/products/detail/pack/DY0007">Example</a><span data-testid="aviary-dropdown-button-base">300 tablets</span>
@@ -64,7 +82,7 @@ async function exercise(scenario:string, width:number) {
           '<a aria-label="Example" data-testid="go-to-pdp" href="/products/detail/pack/DY0007">Example</a>'+
           '<span data-testid="aviary-dropdown-button-base">300 tablets</span><button>Add to cart</button></div>');
       }
-      if(rotate && url.pathname==="/shop" && !url.search) {
+      if((rotate || configured) && url.pathname==="/shop" && !url.search) {
         const cookies=await context.cookies(url.href);
         if(!cookies.some(c=>c.name==="session" && c.value==="updated")) return html("Access denied",403);
       }
@@ -73,6 +91,7 @@ async function exercise(scenario:string, width:number) {
       if(first && scenario==="persistentLink")return html('<a href="/login">Sign in</a>');
       if(scenario==="challenge")return html(login+'Verify you are human',403);
       if(scenario==="mfa")return html(login+'Enter verification code');
+      if(scenario==="existingCart")return html('<button aria-label="Account Dropdown">Account</button><button>Cart (3)</button>');
       if(scenario==="occupied")return html('<button aria-label="Account Dropdown">Account</button><button>Cart (1)</button>');
       const header='<button aria-label="Account Dropdown">Account</button><button id="cart" onclick="document.querySelector(\'aside\').hidden=false">Cart (0)</button><aside hidden><span>Your cart is empty</span></aside>';
       if(url.pathname==="/shop"){
@@ -80,11 +99,15 @@ async function exercise(scenario:string, width:number) {
           return html(`<a href="/login">Sign in</a><div hidden id="account">${scenario==="hydrating"?header:scenario==="lateMfa"?"Enter verification code":""}</div>
             <script>setTimeout(()=>{document.querySelector('a').remove();document.getElementById('account').hidden=false;},450)</script>`);
         if(!url.search)return html(header);
+        if(scenario==="secondMissing" && url.searchParams.get("query")==='"OTHER"')return html(header+
+          '<a data-testid="go-to-pdp" href="/products/detail/other/A">A</a><a data-testid="go-to-pdp" href="/products/detail/other/B">B</a>');
         return html(header+'<a data-testid="go-to-pdp" href="/products/detail/pack/DY0001">Example</a>');
       }
       if(url.pathname==="/products/detail/pack/DY0001"){
+        const status=scenario==="deniedProduct"?403:200;
         return html(header+`
           <section data-testid="aviary-columns"><h1>Example</h1><p>Item Code</p><p id="sku">DY0001</p>
+          ${scenario==="backorder"?"<p>Out of stock</p>":""}
           <button onclick="setTimeout(()=>pack.hidden=false,180)">150 tablets</button>
           <button role="menuitemradio" hidden id="pack" onclick="sku.textContent='DY0007';this.hidden=true">300 tablets</button>
           <input aria-label="Quantity selector" type="number" value="1" aria-valuenow="1"
@@ -93,7 +116,7 @@ async function exercise(scenario:string, width:number) {
           <button onclick="const q=document.querySelector('input').value;
             localStorage.units=q; console.log('add:'+sku.textContent+':'+q);
             cart.textContent='Cart ('+q+')';view.hidden=false">Add to cart</button>
-          <a hidden id="view" href="/checkout">View cart</a></section>`);
+          <a hidden id="view" href="/checkout">View cart</a></section>`,status);
       }
       if(url.pathname==="/checkout"){
         return html(`<div data-e2e="line-wrapper"><a href="/products/detail/pack/DY0007">Example</a>
@@ -125,8 +148,8 @@ async function exercise(scenario:string, width:number) {
     return {newContext:async()=>({
       addCookies: async (cookies: Parameters<typeof context.addCookies>[0]) => {
         await context.addCookies(cookies);
-        const stored=await context.cookies("https://emersonecologics.com/shop");
-        if(!overlap || inventory) assert.deepEqual(stored.filter(c=>c.name==="session").map(c=>c.value), [rotate&&!inventory?"updated":"fixture"]);
+        const stored=await context.cookies(origin+"/shop");
+        if(!overlap || inventory) assert.deepEqual(stored.filter(c=>c.name==="session").map(c=>c.value), [(rotate || configured)&&!inventory?"updated":"fixture"]);
         cookieReads++;
       },
       newPage:async()=>page,route:context.route.bind(context)}),
@@ -134,7 +157,9 @@ async function exercise(scenario:string, width:number) {
   };
   const queued = createSerializedSupplierBrowserLauncher(mode=>launch(mode==="managed"));
   const adapter = new EmersonCatalogSupplierAdapter(supplier,{cookieHeader:"session=fixture",username:"example",password:"example",
-    fetchImpl:async()=>{
+    ...(configured?{catalogUrls:[origin+"/shop?sort=price"]}:{}),
+    fetchImpl:async input=>{
+      seenOrigins.add(new URL(String(input)).origin);
       if(scenario==="initialLink")return new Response('<a href="/login">Sign in</a>');
       if(!refused[scenario])return new Response("<html></html>");
       const catalog={
@@ -180,6 +205,13 @@ async function exercise(scenario:string, width:number) {
       console.log({scenario,width,outcome:"two_factor_required",adds,renewals});
       return;
     }
+    if(parent && scenario!=="parentVariant"){
+      if(scenario==="parentBlocked")await assert.rejects(adapter.lookupProduct("DY0007"),{kind:"verification_required"});
+      else if(scenario==="parentChanged")assert.equal(await adapter.lookupProduct("DY0007"),null);
+      else assert.equal((await adapter.lookupProduct("DY0007"))?.stockStatus,"unknown");
+      assert.deepEqual([adds,renewals,shippingVisits,denied.length],[0,0,0,0]);
+      console.log({scenario,width,adds,renewals});return;
+    }
     let waiting:ReturnType<typeof adapter.prepareCart>|undefined;
     if(inventoryFirst){
       const lookup=adapter.lookupProduct("DY0007",{dryRun:true});
@@ -191,13 +223,23 @@ async function exercise(scenario:string, width:number) {
       assert.equal(product?.stockStatus,"in_stock");
       assert.equal(product?.sku,"DY0007");
       assert.match(product!.title,/300 tablets/);
+      assert.equal(new URL(product!.productUrl!).origin,origin);
+      if(parent){
+        assert.equal(new URL(product!.productUrl!).searchParams.get("query"),'"DY0007"');
+        assert.equal(product!.quantity,undefined);
+        assert.equal(product!.cost,undefined);
+        assert.equal(adds,0);
+      }
     }
-    const result=cleanup?await adapter.testCart():await (waiting??adapter.prepareCart(command));
+    const request=scenario==="secondMissing"?{...command,items:[...command.items,{supplierSku:"OTHER",quantity:1,packageHint:""}]}:command;
+    const result=cleanup?await adapter.testCart():await (waiting??adapter.prepareCart(request));
     const outcome=typeof result==="string"?result:result.reason??result.status;
-    const expected:Record<string,string>={lateRotation:"prepared",hydrating:"prepared",initialLink:"prepared",
+    const expected:Record<string,string>={oldEntry:"prepared",parentVariant:"prepared",existingCart:"unexpected_existing_cart",
+      deniedProduct:"verification_required",secondMissing:"item_not_found",backorder:"quantity_unavailable",lateRotation:"prepared",hydrating:"prepared",initialLink:"prepared",
       lateMfa:"two_factor_required",vanishingLink:"auth_required",domainRotation:"prepared",rotation:"prepared",rotateCleanup:"passed",cleanup:"passed",expired:"prepared",persistentLink:"prepared",normal:"prepared",challenge:"verification_required",
       mfa:"two_factor_required",occupied:"unexpected_existing_cart",changed:"unexpected_existing_cart",reverted:"variant_mismatch"};
     console.log({scenario,width,outcome,renewals,adds,removes,shippingVisits,cookieReads});
+    assert.deepEqual([...seenOrigins],[origin]);
     assert.equal(cookieReads,inventoryFirst?2:1);
     assert.deepEqual(denied,[]);assert.equal(wrong,false);
     assert.equal(outcome,expected[scenario]);
@@ -213,7 +255,7 @@ async function exercise(scenario:string, width:number) {
 }
 try{
   let failures=0;
-  for(const width of [1440,390])for(const scenario of ["lateRotation","initialLink","hydrating","lateMfa","vanishingLink","lateChallenge","domainRotation","denied","limited","unauthorized","rotation","rotateCleanup","expired","persistentLink","normal","cleanup","occupied","reverted","changed","challenge","mfa"]){
+  for(const width of [1440,390])for(const scenario of ["oldEntry","parentVariant","parentBlocked","parentDisabled","parentChanged","existingCart","deniedProduct","secondMissing","backorder","lateRotation","initialLink","hydrating","lateMfa","vanishingLink","lateChallenge","domainRotation","denied","limited","unauthorized","rotation","rotateCleanup","expired","persistentLink","normal","cleanup","occupied","reverted","changed","challenge","mfa"]){
     try{await exercise(scenario,width);}catch(error){console.error(error);failures++;}
   }
   assert.equal(failures,0);

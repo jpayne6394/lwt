@@ -4,6 +4,7 @@ const origins = ["https://emersonecologics.com", "https://www.emersonecologics.c
 const shopUrls = origins.map(origin => origin + "/shop");
 
 export interface BrowserSession {
+  readonly storefront?: string;
   restore(context: BrowserContext): Promise<void>;
   verified(page: Page): Promise<void>;
 }
