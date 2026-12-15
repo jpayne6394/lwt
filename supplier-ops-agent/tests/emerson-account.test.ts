@@ -5,6 +5,7 @@ import { describeSupplierAuthConfiguration } from "../src/suppliers/auth-diagnos
 import { createAdaptersFromEnv } from "../src/suppliers/factory.ts";
 import { pinnedEmersonAccount } from "../src/suppliers/emerson-account.ts";
 import { EmersonCatalogSupplierAdapter } from "../src/suppliers/emerson-catalog-adapter.ts";
+import { SupplierAdapterError } from "../src/suppliers/types.ts";
 import { cartPrepareReceipt, type SupplierCartPrepareCommand } from "../src/suppliers/cart-preparation.ts";
 
 const command: SupplierCartPrepareCommand = { protocolVersion: "supplier_cart_prepare_v1", commandId: "79a6320b-cfc7-458b-ab07-e30805b960a2",
@@ -121,4 +122,53 @@ test("overlapping inventory and preparation use the same orders login once and p
   assert.ok(stock);
   assert.equal(result.reason, "unexpected_existing_cart");
   assert.deepEqual([logins, reads, carts], [1, 1, 1]);
+});
+
+test("orders stock and carts share a supplier refusal even if a legacy catalog claims the item is available", async () => {
+  let reads = 0, publicReads = 0, logins = 0, carts = 0;
+  const catalog = {
+    "Product:p": { __typename: "Product", id: "p", name: "Sample", brand: { __ref: "Brand:b" }, availableOrMasterVariant: { __ref: "Variant:v" } },
+    "Brand:b": { __typename: "Brand", name: "Sample" },
+    "Variant:v": { __typename: "Variant", sku: "DY0007", name: "Sample 300 tablets", inStock: true, quantityAvailable: 3, price: 5 },
+  };
+  const state = Buffer.from(encodeURIComponent(JSON.stringify(catalog))).toString("base64");
+  const adapter = new EmersonCatalogSupplierAdapter(supplier, {
+    ...pinnedEmersonAccount({ ...pinned, ...site }), signedInCatalog: true, cookieHeader: "session=fixture",
+    fetchImpl: async () => { publicReads++; return new Response('<meta name="apollo-state" content="' + state + '"/>'); },
+    renderCatalogImpl: async () => {
+      reads++;
+      throw new SupplierAdapterError(supplier.id, "verification_required", "Declined", "challenge_required");
+    },
+    authenticateSessionImpl: async () => { logins++; throw new Error("unexpected sign-in"); },
+    prepareCartImpl: async c => { carts++; return cartPrepareReceipt(c, "blocked", "unexpected_existing_cart"); },
+  });
+  await assert.rejects(adapter.lookupProduct("DY0007"), { kind: "verification_required" });
+  assert.equal((await adapter.prepareCart(command)).reason, "verification_required");
+  assert.equal(await adapter.testCart(), "challenge_required");
+  await assert.rejects(adapter.fetchProducts(), { kind: "verification_required" });
+  assert.deepEqual({reads,publicReads,logins,carts}, {reads:1,publicReads:0,logins:0,carts:0});
+});
+
+test("a newly signed-in stock check keeps its own tab and passes a supplier stop to a waiting cart", async () => {
+  let renewals=0, tabs=0, carts=0, publicReads=0;
+  const tab = {} as import("playwright").Page;
+  const adapter = new EmersonCatalogSupplierAdapter(supplier, {
+    ...pinnedEmersonAccount({ ...pinned, ...site }), signedInCatalog:true,
+    authenticateSessionImpl:async (_input,usePage) => {
+      renewals++;
+      await usePage?.("session=fixture",tab);
+      return "session=fixture";
+    },
+    fetchImpl: async () => { publicReads++; return new Response("<html></html>"); },
+    renderCatalogImpl:async (_url,_cookie,_supplier,_observe,_session,page) => {
+      tabs++;
+      assert.equal(page,tab);
+      throw new SupplierAdapterError(supplier.id,"verification_required","Declined","challenge_required");
+    },
+    prepareCartImpl:async c => { carts++; return cartPrepareReceipt(c,"blocked","unexpected_existing_cart"); },
+  });
+  const [stock,cart]=await Promise.all([assert.rejects(adapter.lookupProduct("DY0007"),{kind:"verification_required"}),adapter.prepareCart(command)]);
+  assert.equal(stock,undefined);
+  assert.equal(cart.reason,"verification_required");
+  assert.deepEqual({renewals,tabs,carts,publicReads},{renewals:1,tabs:1,carts:0,publicReads:0});
 });

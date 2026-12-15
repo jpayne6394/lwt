@@ -12,6 +12,7 @@ export function createAdaptersFromEnv(suppliers: SupplierConfig[], env: NodeJS.P
     if (orders) {
       return new EmersonCatalogSupplierAdapter(supplier, {
         ...orders,
+        signedInCatalog: true,
         catalogUrls: parseEmersonCatalogUrls(env.SUPPLIER_CATALOG_URLS_EMERSON_ECOLOGICS),
       });
     }
