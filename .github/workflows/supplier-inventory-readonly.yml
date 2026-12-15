@@ -1,10 +1,7 @@
 name: Supplier inventory read-only check
 
 on:
-  schedule:
-    # Monday 10:15 UTC. This starts the sleeping Render worker only to perform
-    # the existing dry-run supplier check; it never writes changes to Shopify.
-    - cron: "15 10 * * 1"
+  # Supplier checks run only on explicit staff request.
   workflow_dispatch:
 
 permissions:
@@ -28,9 +25,6 @@ jobs:
           fi
           curl \
             --fail-with-body \
-            --retry 2 \
-            --retry-all-errors \
-            --retry-delay 20 \
             --max-time 1200 \
             --request POST \
             --header "Authorization: Bearer ${SUPPLIER_OPS_RUN_TOKEN}" \

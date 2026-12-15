@@ -98,10 +98,6 @@ jobs:
         shell: bash
         run: |
           should_run_inventory="${RUN_INVENTORY_INPUT}"
-          if [ "${GITHUB_EVENT_NAME}" = "schedule" ] && [ "$(date -u +%u)" = "1" ]; then
-            should_run_inventory="true"
-          fi
-
           if [ "${should_run_inventory}" = "true" ]; then
             npm run intelligence:inventory
           else
