@@ -6,7 +6,7 @@ import { startServer, type ServerContext } from "../src/server/server.ts";
 import { MemoryRepository } from "../src/storage/memory-repository.ts";
 import { describeSupplierAuthConfiguration } from "../src/suppliers/auth-diagnostics.ts";
 import { EmersonCatalogSupplierAdapter } from "../src/suppliers/emerson-catalog-adapter.ts";
-import { SUPPLIER_AUTH_ISSUES, SupplierAdapterError, type SupplierConfig } from "../src/suppliers/types.ts";
+import { SUPPLIER_AUTH_ISSUES, SupplierAdapterError, SupplierLoginPageRefusal, type SupplierConfig } from "../src/suppliers/types.ts";
 
 const supplier: SupplierConfig = { id: "emerson-ecologics", name: "Emerson Ecologics", mode: "website", brands: [], notes: "" };
 const readToken = "r".repeat(40);
@@ -184,6 +184,20 @@ test("configuration checks refuse shared authority and missing adapters", async 
         body: JSON.stringify({expected:"f".repeat(64)}) });
       assert.equal(res.status,status);
       assert.deepEqual(await res.json(), {ok:false});
+    });
+  }
+});
+
+test("an authenticated lookup distinguishes a refused login document from credential errors without exposing provider text", async () => {
+  const untrusted = Object.assign(new SupplierAdapterError(supplier.id, "verification_required", "private-detail"), {status:403});
+  for (const error of [new SupplierLoginPageRefusal(supplier.id, 403), new SupplierLoginPageRefusal(supplier.id, 429), untrusted]) {
+    await withServer({lookupSupplierProduct: async () => { throw error; }}, async url => {
+      const response = await fetch(url + "/api/suppliers/lookup", {method:"POST",
+        headers:{authorization:"Bearer " + readToken, "content-type":"application/json"},
+        body:JSON.stringify({supplierKey:supplier.id, supplierSku:"DY0007"})});
+      assert.equal(response.status, 502);
+      assert.deepEqual(await response.json(), { error:"supplier_lookup_failed", reason:"verification_required",
+        ...(error instanceof SupplierLoginPageRefusal ? {signInPageStatus:error.status} : {}) });
     });
   }
 });

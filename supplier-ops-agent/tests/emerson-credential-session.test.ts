@@ -3,7 +3,7 @@ import test from "node:test";
 import type { Browser, Page } from "playwright";
 import { signInEmersonWithCredentials, readRenderedEmersonCatalog, EmersonSessionExpiredError, createEmersonAccountVerifier,
   EmersonCatalogSupplierAdapter, EMERSON_AUTH_PROGRESS_STAGES, emersonLoginPageErrorCategory } from "../src/suppliers/emerson-catalog-adapter.ts";
-import { SupplierAdapterError } from "../src/suppliers/types.ts";
+import { SupplierAdapterError, SupplierLoginPageRefusal } from "../src/suppliers/types.ts";
 
 const input = { username: "private-account", password: "private-password", supplierId: "emerson-ecologics" };
 
@@ -816,4 +816,26 @@ test("a provisional public link after credential submission waits for the accoun
   assert.deepEqual(harness.events.filter(event => /Sign in|read-verified-session/.test(event)),
     ["activate:Sign in", "provisional:Sign in", "read-verified-session"]);
   assert.equal(harness.pageCount(), 1);
+});
+
+test("the same refused login document explains stock and cart holds without another supplier request", async () => {
+  for (const status of [403, 429] as const) {
+    const harness = browserHarness({ loginHttpStatus: status });
+    let now = Date.parse("2026-12-15T21:05:16Z");
+    const adapter = new EmersonCatalogSupplierAdapter({id:"emerson-ecologics", name:"Emerson", mode:"website", brands:[], notes:""}, {
+      username:input.username, password:input.password, nowImpl:() => now, launchCartBrowserImpl:harness.launch,
+    });
+    const refused = (err: unknown) => err instanceof SupplierLoginPageRefusal && err.status === status;
+    await assert.rejects(adapter.lookupProduct("DY0007"), refused);
+    const observations: unknown[] = [];
+    now += 30_000;
+    assert.equal(await adapter.inspectSavedSession(event => observations.push(event)), "challenge_required");
+    assert.equal(await adapter.testCart(undefined, event => observations.push(event)), "challenge_required");
+    await assert.rejects(adapter.lookupProduct("DY0001"), refused);
+    assert.deepEqual(observations, Array(2).fill({notice:status === 403 ? "access_denied" : "too_many_attempts",
+      observedAt:"2026-12-15T21:05:16.000Z", expiresAt:"2026-12-15T21:05:16.000Z", open:false}));
+    now += 5 * 60_000;
+    assert.equal(await adapter.inspectSavedSession(), "saved_session_missing");
+    assert.deepEqual(harness.events, ["goto:https://emersonecologics.com/login", "browser-closed"]);
+  }
 });

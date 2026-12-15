@@ -8,7 +8,7 @@ import type {
   SupplierConnectionCheck,
   SupplierAuthIssue,
 } from "./types.ts";
-import { isSupplierAuthIssue, SupplierAdapterError } from "./types.ts";
+import { isSupplierAuthIssue, SupplierAdapterError, SupplierLoginPageRefusal } from "./types.ts";
 import { cartPrepareReceipt, type SupplierCartPrepareCommand, type SupplierCartPrepareReceipt } from "./cart-preparation.ts";
 
 import { EmersonSessionMemory, emersonSessionCookies, type BrowserSession } from "./emerson-session-memory.ts";
@@ -66,7 +66,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   readonly #now: () => number;
   readonly #launchCartBrowser: typeof launchSupplierBrowser;
   #refreshPending?: Promise<void>;
-  #renewalFailure?: { kind: SupplierAdapterError["kind"]; authIssue: SupplierAuthIssue; retryAt: number };
+  #renewalFailure?: { kind: SupplierAdapterError["kind"]; authIssue: SupplierAuthIssue; retryAt: number; pageStatus?: 403 | 429; observedAt: number };
   readonly #fetch: typeof fetch;
   readonly #renderCatalog: EmersonRenderedCatalogReader;
   readonly #prepareCart: NonNullable<EmersonCatalogAdapterConfig["prepareCartImpl"]>;
@@ -192,6 +192,8 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   async inspectSavedSession(observe?: ObserveSignIn): Promise<import("./emerson-session-view.ts").SavedEmersonSessionStatus> {
     // Inspection is read-only. Never probe the previous session mid-renewal.
     if (this.#refreshPending) return "unavailable";
+    // Surface a recent inventory refusal in Orders without probing an absent session.
+    if (this.#heldLoginPage(observe)) return "challenge_required";
     if (!this.#session.available) return "saved_session_missing";
     try {
       this.#respectRefusal();
@@ -361,6 +363,8 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
 
   async #withSessionRenewal<T>(read: (cookie: string) => Promise<T>, observe?: ObserveSignIn,
     useVerifiedPage?: (cookie: string, page: import("playwright").Page) => Promise<T>): Promise<T> {
+    const pageStop = this.#heldLoginPage(observe);
+    if (pageStop) throw new SupplierLoginPageRefusal(this.supplier.id, pageStop);
     this.#respectRefusal();
     const previous = this.#session.version;
     // A browser queue alone cannot protect an HTTP read or a cart starting
@@ -412,6 +416,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
           this.#renewalFailure = undefined;
         } catch (error) {
           this.#rememberRenewalFailure(error);
+          if (error instanceof SupplierLoginPageRefusal) throw error;
           throw new SupplierAdapterError(this.supplier.id, this.#renewalFailure!.kind,
             "Emerson saved-account renewal could not be completed", this.#renewalFailure!.authIssue);
         }
@@ -433,6 +438,15 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
       "Emerson verification required", mfa ? "mfa_required" : "challenge_required"));
   }
 
+  #heldLoginPage(observe?: ObserveSignIn) {
+    const stop = this.#renewalFailure;
+    if (!stop?.pageStatus || stop.retryAt <= this.#now()) return;
+    const time = new Date(stop.observedAt).toISOString();
+    observe?.({ notice: stop.pageStatus === 403 ? "access_denied" : "too_many_attempts",
+      observedAt: time, expiresAt: time, open: false });
+    return stop.pageStatus;
+  }
+
   #respectRefusal() {
     const stop = this.#renewalFailure;
     if (stop && stop.retryAt > this.#now() && ["challenge_required","mfa_required"].includes(stop.authIssue)) {
@@ -443,7 +457,10 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   #rememberRenewalFailure(error: unknown) {
     const kind = error instanceof SupplierAdapterError && ["login_failed", "verification_required", "two_factor_required"].includes(error.kind)
       ? error.kind : "login_failed";
-    this.#renewalFailure = { kind, authIssue: authenticationIssue(error, "login_confirmation_missing"), retryAt: this.#now() + 5 * 60_000 };
+    const observedAt = this.#now();
+    this.#renewalFailure = { kind, authIssue: authenticationIssue(error, "login_confirmation_missing"),
+      observedAt, retryAt: observedAt + 5 * 60_000,
+      pageStatus: error instanceof SupplierLoginPageRefusal ? error.status : undefined };
   }
 
   #check(status: SupplierConnectionCheck["status"], message: string, authIssue?: SupplierAuthIssue): SupplierConnectionCheck {
@@ -557,7 +574,8 @@ async function authenticateEmersonPage(input: EmersonLoginInput,
         console.info("[supplier-sign-in] Login document status", status);
         if (status === 403) visibleNotice = "access_denied";
         if (status === 429) visibleNotice = "too_many_attempts";
-        if (status === 401 || status === 403 || status === 429) throw new SupplierAdapterError(input.supplierId, "verification_required", "Supplier declined the sign-in page", "challenge_required");
+        if (status === 403 || status === 429) throw new SupplierLoginPageRefusal(input.supplierId, status);
+        if (status === 401) throw new SupplierAdapterError(input.supplierId, "verification_required", "Supplier declined the sign-in page", "challenge_required");
         if (!response.ok()) throw new SupplierAdapterError(input.supplierId, "login_failed", "Supplier login page unavailable", "supplier_page_unavailable");
       }
       assertAccountUrl();

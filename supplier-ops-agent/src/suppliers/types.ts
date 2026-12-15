@@ -82,3 +82,12 @@ export class SupplierAdapterError extends Error {
   }
 }
 
+
+/** The sign-in document was refused before the worker could fill either field. */
+export class SupplierLoginPageRefusal extends SupplierAdapterError {
+  readonly status: 403 | 429;
+  constructor(supplierId: string, status: 403 | 429) {
+    super(supplierId, "verification_required", "Supplier declined the sign-in page", "challenge_required");
+    this.status = status;
+  }
+}

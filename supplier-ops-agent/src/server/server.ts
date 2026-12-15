@@ -13,7 +13,7 @@ import type { IntelligenceRunType } from "../agents/intelligenceTypes.ts";
 import type { AgentMemoryService } from "../memory/memory-service.ts";
 import type { SupplierOpsRepository } from "../storage/repository.ts";
 import type { SupplierConfig } from "../suppliers/types.ts";
-import { isSupplierAuthIssue, type SupplierAuthIssue, type SupplierConnectionCheck } from "../suppliers/types.ts";
+import { SupplierLoginPageRefusal, isSupplierAuthIssue, type SupplierAuthIssue, type SupplierConnectionCheck } from "../suppliers/types.ts";
 import type { SupplierProduct } from "../domain/types.ts";
 import type { SupplierAuthConfiguration } from "../suppliers/auth-diagnostics.ts";
 import { renderAdminPage } from "./admin-ui.ts";
@@ -510,7 +510,10 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
       const kind = error && typeof error === "object" && "kind" in error ? String(error.kind) : "";
       const reason = ["verification_required","two_factor_required","login_failed","not_configured","parse_failed"].includes(kind)
         ? kind : error instanceof Error && /timeout|timed out/i.test(error.name+" "+error.message) ? "timeout" : "unavailable";
-      sendJson(response, 502, { error: code, reason });
+      // Preserve the existing stop reason for older Synapse clients and scheduled holds.
+      const signInPageStatus = error instanceof SupplierLoginPageRefusal && error.supplierId === "emerson-ecologics"
+        && (error.status === 403 || error.status === 429) ? error.status : undefined;
+      sendJson(response, 502, { error: code, reason, signInPageStatus });
     }
     return;
   }
