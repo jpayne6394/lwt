@@ -274,6 +274,7 @@ function providerHarness(options: { shopStatus?: number; passwordPrompt?: boolea
     getByText: (text: string) => loc(text === "Your cart is empty" ? "empty" : "label"),
     getByRole: (role: string, settings: { name?: string | RegExp } = {}) => {
       if (role === "heading") return loc("heading");
+      if (role === "button" && settings.name === "Quick Order") return loc("never");
       if (matches(settings.name, "Toggle profile account settings")) return loc("profile");
       if (role === "button" && matches(settings.name, `Cart (${cart.reduce((sum, row) => sum + row.quantity, 0)})`)) return loc("cartbutton");
       if (role === "menuitemradio" && (!settings.name || matches(settings.name, "300 tablets"))) return loc("option");

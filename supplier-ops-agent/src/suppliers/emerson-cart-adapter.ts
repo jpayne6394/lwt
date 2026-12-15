@@ -37,11 +37,53 @@ export function emersonCartItemsMatch(actual: CartItem[], wanted: CartItem[]): b
   return actual.length === wanted.length && wanted.every((item) => actual.some((row) => row.supplierSku === item.supplierSku && row.quantity === item.quantity));
 }
 
+// Quick Order is a lookup only. Never click its Add button. A supplier result
+// must resolve to one exact detail link before we use the normal product controls.
+async function quickOrderDetail(page: Page, sku: string): Promise<string | undefined> {
+  const quick = page.getByRole("button", { name: "Quick Order", exact: true });
+  if (!await visible(quick)) return;
+  await assertBuildPage(page);
+  await quick.click({ timeout: 4_000 });
+  const panel = page.getByRole("dialog").filter({ has: page.getByRole("searchbox", { name: "Product code", exact: true }) });
+  const input = panel.getByRole("searchbox", { name: "Product code", exact: true });
+  await input.waitFor({ state: "visible", timeout: 4_000 });
+  if ((await input.inputValue()).trim() && await input.inputValue() !== sku) throw new CartStop("variant_mismatch");
+  await input.fill(sku, { timeout: 4_000 });
+  const link = panel.getByTestId("go-to-pdp-button");
+  await link.waitFor({ state: "visible", timeout: 8_000 }).catch(() => undefined);
+  await assertBuildPage(page);
+  if (await link.count() !== 1 || !await visible(link)) throw new CartStop("item_not_found");
+  const href = await link.getAttribute("href");
+  if (!href || await input.inputValue() !== sku) throw new CartStop("variant_mismatch");
+  const exact = new URL(href, page.url());
+  assertEmersonCartNavigation(exact.href);
+  if (exact.origin !== new URL(page.url()).origin || exact.search || exact.hash ||
+      !exact.pathname.startsWith("/products/detail/") || exact.pathname.split("/").at(-1) !== sku) {
+    throw new CartStop("variant_mismatch");
+  }
+  for (const candidate of await panel.locator('a[href*="/products/detail/"]').all()) {
+    if (await visible(candidate) && new URL((await candidate.getAttribute("href")) ?? "", page.url()).href !== exact.href)
+      throw new CartStop("variant_mismatch");
+  }
+  return exact.href;
+}
+
+async function detailTitle(primary: Locator) {
+  // The current detail panel contains an H2 for the product AND an H4 for
+  // its brand. Only use a unique product heading or a single legacy heading.
+  const heading = primary.getByRole("heading", { level: 2 });
+  const title = (await heading.count()) === 1 ? heading : primary.getByRole("heading");
+  if (await title.count() !== 1) throw new CartStop("variant_mismatch");
+  return (await title.innerText({ timeout: 2_000 })).trim();
+}
+
 /** Exact search may point to a parent product; its default SKU is never accepted as the requested variant. */
 async function openExactEmersonProduct(page: Page, item: SupplierCartPrepareCommand["items"][number]): Promise<{ primary: Locator; readCode: () => Promise<string>; pack: string }> {
   const search = new URL("/shop", page.url());
   search.searchParams.set("query", `"${item.supplierSku}"`);
   await navigate(page, search.toString());
+  const exact = await quickOrderDetail(page, item.supplierSku);
+  if (exact) return selectEmersonVariant(page, exact, item, item.supplierSku);
   const links = page.locator('a[data-testid="go-to-pdp"]');
   await links.first().waitFor({ state: "visible", timeout: 20_000 }).catch(() => undefined);
   const hrefs = new Set<string>();
@@ -72,7 +114,7 @@ async function selectedPack(column: Locator, expected: string) {
   for (const control of controls) if (await visible(control)) labels.push((await control.innerText()).trim());
   if (labels.length) return labels.length === 1 && normalizePack(labels[0]) === normalizePack(expected);
   // A single-size page can present its package in the title instead of a picker.
-  const title = await column.getByRole("heading").innerText({ timeout: 2_000 });
+  const title = await detailTitle(column);
   const labelsInTitle = title.match(/\b\d+(?:[.,]\d+)?\s*(?:tabs?|tablets?|caps?|capsules?|softgels?)\b/gi) ?? [];
   return labelsInTitle.length === 1 && normalizePack(labelsInTitle[0]) === normalizePack(expected);
 }
@@ -131,7 +173,7 @@ const unavailableLabel = /\b(?:out of stock|back[ -]?order(?:ed)?|sold out|curre
 /** Exact search may return the default pack. Never copy its price or count. */
 export async function readEmersonPackStock(page: Page, parent: string, sku: string, parentCode = "DY0001"): Promise<Record<string,unknown> | null> {
   const url = new URL(parent, page.url());
-  const code = /^\/products\/detail\/[^/]+\/([A-Za-z0-9._-]+)\/?$/.exec(url.pathname)?.[1];
+  const code = /^\/products\/detail\/(?:[^/]+\/){1,5}([A-Za-z0-9._-]+)\/?$/.exec(url.pathname)?.[1];
   if (url.origin !== new URL(page.url()).origin || !code || parentCode !== code || sku === code
       || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(sku) || url.search || url.hash || url.username || url.password) return null;
   // Preserve the independently reviewed pair. Other products require the
@@ -139,8 +181,11 @@ export async function readEmersonPackStock(page: Page, parent: string, sku: stri
   if (sku === "DY0007" && code !== "DY0001") return null;
   const hint = sku === "DY0007" ? "300 tablets" : "";
   try {
-    const { primary, readCode, pack: packageHint } = await selectEmersonVariant(page, url.href, { supplierSku: sku, packageHint: hint }, code);
-    const title = (await primary.getByRole("heading").innerText({ timeout: 2_000 })).trim();
+    const exact = await quickOrderDetail(page, sku);
+    const { primary, readCode, pack } = await selectEmersonVariant(page, exact ?? url.href, { supplierSku: sku, packageHint: hint }, exact ? sku : code);
+    const selected = packButtons(primary);
+    const packageHint = pack || (await selected.count() === 1 && await visible(selected) ? (await selected.innerText()).trim() : "");
+    const title = await detailTitle(primary);
     const text = await primary.innerText({ timeout: 2_000 });
     const add = primary.getByRole("button", { name: "Add to cart", exact: true });
     const enabled = await visible(add) && await add.isEnabled() && (await add.getAttribute("aria-disabled")) !== "true";
@@ -151,7 +196,7 @@ export async function readEmersonPackStock(page: Page, parent: string, sku: stri
     return { sku, title: title.toLowerCase().includes(packageHint.toLowerCase()) ? title : title + " (" + packageHint + ")", available };
   } catch (error) {
     if (error instanceof CartStop) {
-      if (error.reason === "variant_mismatch") return null;
+      if (error.reason === "variant_mismatch" || error.reason === "item_not_found") return null;
       if (error.reason === "verification_required" || error.reason === "two_factor_required") {
         throw new SupplierAdapterError(SUPPLIER, error.reason, "Emerson requires verification for this product");
       }
@@ -402,7 +447,22 @@ async function verifyEmptyEmersonCart(page: Page) {
   const emptyCart = page.getByRole("button", { name: /^Cart\s*\(0\)$/ });
   if (!(await emptyCart.isVisible().catch(() => false))) throw new CartStop("cart_not_verified");
   await emptyCart.click({ timeout: 5_000 });
-  await page.getByText("Your cart is empty", { exact: true }).waitFor({ state: "visible", timeout: 10_000 });
+  const empty = page.getByText("Your cart is empty", { exact: true });
+  await empty.waitFor({ state: "visible", timeout: 10_000 });
+  // A freshly loaded account may display a provisional zero. Confirm the
+  // drawer and the count still agree after hydration. The product page checks
+  // the expected count again immediately before each Add.
+  await new Promise(resolve => setTimeout(resolve, 850));
+  await assertBuildPage(page);
+  if (await page.getByRole("button", { name: /^Cart\s*\([1-9][0-9]*\)$/ }).isVisible().catch(() => false))
+    throw new CartStop("unexpected_existing_cart");
+  if (!await visible(empty)) throw new CartStop("cart_not_verified");
+  if (!await visible(emptyCart)) {
+    // A modal drawer may hide the header from assistive technology.
+    await page.keyboard.press("Escape");
+    await emptyCart.waitFor({ state: "visible", timeout: 2_000 }).catch(() => undefined);
+    if (!await visible(emptyCart)) throw new CartStop("cart_not_verified");
+  }
 }
 
 const testItem = { supplierSku: "DY0007", packageHint: "300 tablets", quantity: 1 };
