@@ -38,7 +38,7 @@ export function emersonCartItemsMatch(actual: CartItem[], wanted: CartItem[]): b
 }
 
 /** Exact search may point to a parent product; its default SKU is never accepted as the requested variant. */
-async function openExactEmersonProduct(page: Page, item: SupplierCartPrepareCommand["items"][number]): Promise<{ primary: Locator; readCode: () => Promise<string> }> {
+async function openExactEmersonProduct(page: Page, item: SupplierCartPrepareCommand["items"][number]): Promise<{ primary: Locator; readCode: () => Promise<string>; pack: string }> {
   const search = new URL("/shop", page.url());
   search.searchParams.set("query", `"${item.supplierSku}"`);
   await navigate(page, search.toString());
@@ -60,7 +60,24 @@ async function openExactEmersonProduct(page: Page, item: SupplierCartPrepareComm
 
 // Inventory and cart preparation share the option selector and final item-code proof.
 // This part may open the package picker, but cannot add an item or set a quantity.
-async function selectEmersonVariant(page: Page, href: string, item: { supplierSku: string; packageHint: string }) {
+const packLabel = /^\d+(?:[.,]\d+)?\s*[A-Za-z][A-Za-z\s.-]*$/;
+const normalizePack = (text: string) => text.trim().toLowerCase()
+  .replace(/\s+/g,"").replace(/(capsules?|caps?)$/, "capsules").replace(/(tabs?|tablets?)$/, "tablets")
+  .replace(/softgels?$/, "softgels");
+const packButtons = (column: Locator) => column.getByRole("button").filter({ hasText: packLabel });
+
+async function selectedPack(column: Locator, expected: string) {
+  const controls = (await packButtons(column).all());
+  const labels: string[] = [];
+  for (const control of controls) if (await visible(control)) labels.push((await control.innerText()).trim());
+  if (labels.length) return labels.length === 1 && normalizePack(labels[0]) === normalizePack(expected);
+  // A single-size page can present its package in the title instead of a picker.
+  const title = await column.getByRole("heading").innerText({ timeout: 2_000 });
+  const labelsInTitle = title.match(/\b\d+(?:[.,]\d+)?\s*(?:tabs?|tablets?|caps?|capsules?|softgels?)\b/gi) ?? [];
+  return labelsInTitle.length === 1 && normalizePack(labelsInTitle[0]) === normalizePack(expected);
+}
+
+async function selectEmersonVariant(page: Page, href: string, item: { supplierSku: string; packageHint: string }, parentCode?: string) {
   await navigate(page, href);
   const columns = page.locator('[data-testid="aviary-columns"]').filter({ has: page.getByText("Item Code", { exact: true }) })
     .filter({ has: page.getByRole("heading") }).filter({ has: page.getByRole("button", { name: "Add to cart", exact: true }) });
@@ -73,47 +90,65 @@ async function selectEmersonVariant(page: Page, href: string, item: { supplierSk
   const primary = primaryCandidates[0];
   const code = primary.locator('p').filter({ hasText: /^Item Code$/ }).locator('xpath=following-sibling::p[1]');
   const readCode = () => code.innerText({ timeout: 5_000 }).then(value => value.trim());
-  if (await readCode() !== item.supplierSku) {
-    if (!item.packageHint.trim()) throw new CartStop("variant_mismatch");
-    const packages = primary.getByRole("button").filter({ hasText: /^\d+(?:[.,]\d+)?\s*[A-Za-z][A-Za-z\s.-]*$/ });
-    const packageButtons: Locator[] = [];
-    for (const button of await packages.all()) if (await visible(button)) packageButtons.push(button);
-    if (packageButtons.length !== 1) throw new CartStop("variant_mismatch");
+  const initial = await readCode();
+  if (parentCode && initial !== parentCode) throw new CartStop("variant_mismatch");
+  let pack = item.packageHint.trim();
+  if (initial !== item.supplierSku) {
+    const buttons = [];
+    for (const button of await packButtons(primary).all()) if (await visible(button)) buttons.push(button);
+    if (buttons.length !== 1) throw new CartStop("variant_mismatch");
+    const current = normalizePack(await buttons[0].innerText());
     await assertBuildPage(page);
-    await packageButtons[0].click({ timeout: 5_000 });
-    const option = page.getByRole("menuitemradio", { name: item.packageHint, exact: true });
-    // The package picker mounts asynchronously. Wait only for the exact requested option.
-    await option.waitFor({ state: "visible", timeout: 5_000 }).catch(() => undefined);
-    if (await option.count() !== 1 || !(await visible(option))) throw new CartStop("variant_mismatch");
-    await option.click({ timeout: 5_000 });
+    await buttons[0].click({ timeout: 5_000 });
+    const options = page.getByRole("menuitemradio");
+    await options.first().waitFor({ state: "visible", timeout: 5_000 }).catch(() => undefined);
+    const choices: { label: string; loc: Locator }[] = [];
+    for (const option of await options.all()) {
+      if (!await visible(option)) continue;
+      const label = (await option.innerText()).trim();
+      if (!packLabel.test(label) || label.length > 80) throw new CartStop("variant_mismatch");
+      if (pack ? normalizePack(label) === normalizePack(pack) : normalizePack(label) !== current) {
+        choices.push({ label, loc: option });
+      }
+    }
+    // With no size hint, consider only one unambiguous alternate. Its actual
+    // supplier code AND the selected size must agree before any use.
+    if (choices.length !== 1) throw new CartStop("variant_mismatch");
+    pack = choices[0].label;
+    await assertBuildPage(page);
+    await choices[0].loc.click({ timeout: 5_000 });
     // React updates the item code without changing the parent URL.
     await code.filter({ hasText: new RegExp(`^${item.supplierSku.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`) })
       .waitFor({ state: "visible", timeout: 5_000 }).catch(() => undefined);
   }
   if (await readCode() !== item.supplierSku) throw new CartStop("variant_mismatch");
-  return { primary, readCode };
+  if (pack && !await selectedPack(primary, pack)) throw new CartStop("variant_mismatch");
+  return { primary, readCode, pack };
 }
 
 const unavailableLabel = /\b(?:out of stock|back[ -]?order(?:ed)?|sold out|currently unavailable|discontinued)\b/i;
 
-/** A search for the approved 300-tablet pack can return only the 150-tablet parent.
- * Never turn another SKU's price, count, or availability into evidence for this item. */
-export async function readEmersonPackStock(page: Page, parent: string, sku: string): Promise<Record<string,unknown> | null> {
-  if (sku !== "DY0007") return null;
+/** Exact search may return the default pack. Never copy its price or count. */
+export async function readEmersonPackStock(page: Page, parent: string, sku: string, parentCode = "DY0001"): Promise<Record<string,unknown> | null> {
   const url = new URL(parent, page.url());
-  if (url.origin !== new URL(page.url()).origin || !/^\/products\/detail\/.+\/DY0001\/?$/.test(url.pathname)) return null;
-  const packageHint = "300 tablets";
+  const code = /^\/products\/detail\/[^/]+\/([A-Za-z0-9._-]+)\/?$/.exec(url.pathname)?.[1];
+  if (url.origin !== new URL(page.url()).origin || !code || parentCode !== code || sku === code
+      || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(sku) || url.search || url.hash || url.username || url.password) return null;
+  // Preserve the independently reviewed pair. Other products require the
+  // supplier's exact SKU and an unambiguous visible pack on the same page.
+  if (sku === "DY0007" && code !== "DY0001") return null;
+  const hint = sku === "DY0007" ? "300 tablets" : "";
   try {
-    const { primary, readCode } = await selectEmersonVariant(page, url.href, { supplierSku: sku, packageHint });
+    const { primary, readCode, pack: packageHint } = await selectEmersonVariant(page, url.href, { supplierSku: sku, packageHint: hint }, code);
     const title = (await primary.getByRole("heading").innerText({ timeout: 2_000 })).trim();
     const text = await primary.innerText({ timeout: 2_000 });
     const add = primary.getByRole("button", { name: "Add to cart", exact: true });
     const enabled = await visible(add) && await add.isEnabled() && (await add.getAttribute("aria-disabled")) !== "true";
     await assertBuildPage(page);
-    if (!title || await readCode() !== sku || !/\b300\s+tablets\b/i.test(text)) return null;
+    if (!title || !packageHint || await readCode() !== sku || !await selectedPack(primary, packageHint)) return null;
     // A disabled button alone can also mean an account or brand restriction.
     const available = unavailableLabel.test(text) ? false : enabled ? true : undefined;
-    return { sku, title: /\b300\s+tablets\b/i.test(title) ? title : title + " (" + packageHint + ")", available };
+    return { sku, title: title.toLowerCase().includes(packageHint.toLowerCase()) ? title : title + " (" + packageHint + ")", available };
   } catch (error) {
     if (error instanceof CartStop) {
       if (error.reason === "variant_mismatch") return null;
@@ -126,7 +161,7 @@ export async function readEmersonPackStock(page: Page, parent: string, sku: stri
 }
 
 async function checkExactEmersonItem(page: Page, item: SupplierCartPrepareCommand["items"][number], expectedTotal: number) {
-  const { primary, readCode } = await openExactEmersonProduct(page, item);
+  const { primary, readCode, pack } = await openExactEmersonProduct(page, item);
   const quantity = primary.getByRole("spinbutton", { name: "Quantity selector", exact: true });
   const field = primary.locator('input[data-testid="aviary-quantity-selector-input"]');
   if (await quantity.count() !== 1 || await field.count() !== 1) throw new CartStop("quantity_unavailable");
@@ -152,7 +187,7 @@ async function checkExactEmersonItem(page: Page, item: SupplierCartPrepareComman
   await assertBuildPage(page);
   if (unavailableLabel.test(await primary.innerText({ timeout: 2_000 })) ||
     (await add.getAttribute("aria-disabled")) === "true" || !(await add.isEnabled())) throw new CartStop("quantity_unavailable");
-  if (await readCode() !== item.supplierSku) throw new CartStop("variant_mismatch");
+  if (await readCode() !== item.supplierSku || (pack && !await selectedPack(primary, pack))) throw new CartStop("variant_mismatch");
   return add;
 }
 

@@ -16,6 +16,8 @@ const browser = await chromium.launch({executablePath:process.env.CHROMIUM_BIN,h
   args:["--disable-background-networking","--host-resolver-rules=MAP * ~NOTFOUND"]});
 
 async function exercise(scenario:string, width:number) {
+  const otherPack=scenario.startsWith("parentOther");
+  const requested=otherPack?"AB12":"DY0007";
   const configured=scenario==="oldEntry";
   const parent=scenario.startsWith("parent");
   const origin=configured?"https://www.emersonecologics.com":"https://emersonecologics.com";
@@ -24,7 +26,7 @@ async function exercise(scenario:string, width:number) {
   const lateGrid=overlap || scenario==="lateChallenge";
   const rotate=overlap || scenario==="rotation" || scenario==="rotateCleanup" || scenario==="domainRotation";
   const cleanup=scenario==="cleanup" || scenario==="rotateCleanup";
-  const inventoryFirst=configured || scenario==="parentVariant" || scenario==="normal" || rotate || scenario==="initialLink";
+  const inventoryFirst=configured || (scenario==="parentVariant" || scenario==="parentOther") || scenario==="normal" || rotate || scenario==="initialLink";
   let inventoryStarted!:()=>void;
   const started = new Promise<void>(resolve=>{inventoryStarted=resolve;});
   const refused: Record<string,number>={denied:403,limited:429,unauthorized:401};
@@ -47,22 +49,23 @@ async function exercise(scenario:string, width:number) {
           || route.request().method()!=="GET" || route.request().resourceType()!=="document"){
         denied.push("unexpected request");return route.abort();
       }
-      const html=(body:string,status=200)=>route.fulfill({status,contentType:"text/html",body:'<!doctype html><body>'+body+'</body>'});
+      const html=(body:string,status=200)=>route.fulfill({status,contentType:"text/html",body:'<!doctype html><body>'+(otherPack?body.replaceAll('DY0001','AB10').replaceAll('DY0007','AB12').replaceAll('150 tablets','30 capsules').replaceAll('300 tablets','60 capsules'):body)+'</body>'});
       if(refused[scenario]){
         await context.addCookies([{url:url.origin+"/",name:"session",value:"invalid"}]);
         return html('<button aria-label="Account Dropdown">Account</button>',refused[scenario]);
       }
-      if(inventory && parent && url.pathname==="/products/detail/pack/DY0001"){
+      if(inventory && parent && url.pathname===(otherPack?"/products/detail/pack/AB10":"/products/detail/pack/DY0001")){
         if(scenario==="parentBlocked")return html("Access denied",403);
         return html(`<button aria-label="Account Dropdown">Account</button>
           <section data-testid="aviary-columns"><h1>Example</h1><p>Item Code</p><p id="sku">DY0001</p>
           <button id="size" onclick="pack.hidden=false">150 tablets</button>
-          <button role="menuitemradio" hidden id="pack" onclick="sku.textContent='${scenario==="parentChanged"?"DY0009":"DY0007"}';size.textContent='300 tablets';this.hidden=true">300 tablets</button>
+          ${scenario==="parentOtherAmbiguous"?'<button role="menuitemradio">90 capsules</button>':""}
+          <button role="menuitemradio" hidden id="pack" onclick="sku.textContent='${scenario==="parentChanged"?"DY0009":"DY0007"}';size.textContent='${scenario==="parentOtherWrongSize"?"150 tablets":"300 tablets"}';this.hidden=true">300 tablets</button>
           <button ${scenario==="parentDisabled"?"disabled":""} onclick="console.log('add:forbidden')">Add to cart</button>
         </section>`);
       }
       if(inventory){
-        if(url.pathname!=="/shop" || url.searchParams.get("query")!=='"DY0007"') { denied.push("wrong inventory lookup");return route.abort(); }
+        if(url.pathname!=="/shop" || url.searchParams.get("query")!==JSON.stringify(requested)) { denied.push("wrong inventory lookup");return route.abort(); }
         inventoryStarted();
         if(parent)return html('<button aria-label="Account Dropdown">Account</button><div aria-busy="false">'+
           '<a aria-label="Example" data-testid="go-to-pdp" href="/products/detail/pack/DY0001">Example</a>'+
@@ -103,16 +106,16 @@ async function exercise(scenario:string, width:number) {
           '<a data-testid="go-to-pdp" href="/products/detail/other/A">A</a><a data-testid="go-to-pdp" href="/products/detail/other/B">B</a>');
         return html(header+'<a data-testid="go-to-pdp" href="/products/detail/pack/DY0001">Example</a>');
       }
-      if(url.pathname==="/products/detail/pack/DY0001"){
+      if(url.pathname===(otherPack?"/products/detail/pack/AB10":"/products/detail/pack/DY0001")){
         const status=scenario==="deniedProduct"?403:200;
         return html(header+`
           <section data-testid="aviary-columns"><h1>Example</h1><p>Item Code</p><p id="sku">DY0001</p>
           ${scenario==="backorder"?"<p>Out of stock</p>":""}
-          <button onclick="setTimeout(()=>pack.hidden=false,180)">150 tablets</button>
-          <button role="menuitemradio" hidden id="pack" onclick="sku.textContent='DY0007';this.hidden=true">300 tablets</button>
+          <button id="size" onclick="setTimeout(()=>pack.hidden=false,180)">150 tablets</button>
+          <button role="menuitemradio" hidden id="pack" onclick="sku.textContent='DY0007';size.textContent='300 tablets';this.hidden=true">300 tablets</button>
           <input aria-label="Quantity selector" type="number" value="1" aria-valuenow="1"
             data-testid="aviary-quantity-selector-input" oninput="this.setAttribute('aria-valuenow',this.value)"
-            onblur="${scenario==="reverted"?"sku.textContent='DY0001'":scenario==="changed"?"cart.textContent='Cart (1)'":""}">
+            onblur="${scenario==="packReverted"?"document.getElementById('size').textContent='150 tablets'":scenario==="reverted"?"sku.textContent='DY0001'":scenario==="changed"?"cart.textContent='Cart (1)'":""}">
           <button onclick="const q=document.querySelector('input').value;
             localStorage.units=q; console.log('add:'+sku.textContent+':'+q);
             cart.textContent='Cart ('+q+')';view.hidden=false">Add to cart</button>
@@ -136,7 +139,7 @@ async function exercise(scenario:string, width:number) {
       denied.push("unexpected document");return route.abort();
     });
     page.on("console",msg=>{
-      if(msg.text().startsWith("add:")){adds++;if(msg.text()!=="add:DY0007:"+(cleanup?"1":"2"))wrong=true;}
+      if(msg.text().startsWith("add:")){adds++;if(msg.text()!=="add:"+requested+":"+(cleanup?"1":"2"))wrong=true;}
       if(msg.text()==="removed")removes++;
     });
     return page;
@@ -193,8 +196,8 @@ async function exercise(scenario:string, width:number) {
       assert.equal(account,scenario==="unauthorized"?"saved_session_unconfirmed":"challenge_required");
       assert.equal(cart,scenario==="unauthorized"?"auth_required":"challenge_required");
       const reason=scenario==="limited"?"too_many_attempts:false":"access_denied:false";
-      assert.deepEqual(notices,scenario==="unauthorized"?[]:[reason,reason]);
-      assert.equal(cookieReads,2);
+      assert.deepEqual(notices,scenario==="unauthorized"?[]:[reason]);
+      assert.equal(cookieReads,scenario==="unauthorized"?2:1);
       assert.deepEqual([renewals,adds,removes,shippingVisits,denied.length],[0,0,0,0,0]);
       console.log({scenario,width,account,cart,notices,adds,renewals});
       return;
@@ -205,36 +208,36 @@ async function exercise(scenario:string, width:number) {
       console.log({scenario,width,outcome:"two_factor_required",adds,renewals});
       return;
     }
-    if(parent && scenario!=="parentVariant"){
+    if(parent && !inventoryFirst){
       if(scenario==="parentBlocked")await assert.rejects(adapter.lookupProduct("DY0007"),{kind:"verification_required"});
-      else if(scenario==="parentChanged")assert.equal(await adapter.lookupProduct("DY0007"),null);
+      else if(scenario==="parentChanged"||otherPack)assert.equal(await adapter.lookupProduct(requested),null);
       else assert.equal((await adapter.lookupProduct("DY0007"))?.stockStatus,"unknown");
       assert.deepEqual([adds,renewals,shippingVisits,denied.length],[0,0,0,0]);
       console.log({scenario,width,adds,renewals});return;
     }
     let waiting:ReturnType<typeof adapter.prepareCart>|undefined;
     if(inventoryFirst){
-      const lookup=adapter.lookupProduct("DY0007",{dryRun:true});
+      const lookup=adapter.lookupProduct(requested,{dryRun:true});
       if(overlap){
         await Promise.race([started,lookup.then(()=>assert.fail("inventory never started"))]);
         waiting=adapter.prepareCart(command);
       }
       const product=await lookup;
       assert.equal(product?.stockStatus,"in_stock");
-      assert.equal(product?.sku,"DY0007");
-      assert.match(product!.title,/300 tablets/);
+      assert.equal(product?.sku,requested);
+      assert.match(product!.title,otherPack?/60 capsules/:/300 tablets/);
       assert.equal(new URL(product!.productUrl!).origin,origin);
       if(parent){
-        assert.equal(new URL(product!.productUrl!).searchParams.get("query"),'"DY0007"');
+        assert.equal(new URL(product!.productUrl!).searchParams.get("query"),JSON.stringify(requested));
         assert.equal(product!.quantity,undefined);
         assert.equal(product!.cost,undefined);
         assert.equal(adds,0);
       }
     }
-    const request=scenario==="secondMissing"?{...command,items:[...command.items,{supplierSku:"OTHER",quantity:1,packageHint:""}]}:command;
+    const request=otherPack?{...command,items:[{supplierSku:requested,quantity:2,packageHint:"60 caps"}]}:scenario==="secondMissing"?{...command,items:[...command.items,{supplierSku:"OTHER",quantity:1,packageHint:""}]}:command;
     const result=cleanup?await adapter.testCart():await (waiting??adapter.prepareCart(request));
     const outcome=typeof result==="string"?result:result.reason??result.status;
-    const expected:Record<string,string>={oldEntry:"prepared",parentVariant:"prepared",existingCart:"unexpected_existing_cart",
+    const expected:Record<string,string>={parentOther:"prepared",packReverted:"variant_mismatch",oldEntry:"prepared",parentVariant:"prepared",existingCart:"unexpected_existing_cart",
       deniedProduct:"verification_required",secondMissing:"item_not_found",backorder:"quantity_unavailable",lateRotation:"prepared",hydrating:"prepared",initialLink:"prepared",
       lateMfa:"two_factor_required",vanishingLink:"auth_required",domainRotation:"prepared",rotation:"prepared",rotateCleanup:"passed",cleanup:"passed",expired:"prepared",persistentLink:"prepared",normal:"prepared",challenge:"verification_required",
       mfa:"two_factor_required",occupied:"unexpected_existing_cart",changed:"unexpected_existing_cart",reverted:"variant_mismatch"};
@@ -249,13 +252,13 @@ async function exercise(scenario:string, width:number) {
     assert.equal(shippingVisits,outcome==="prepared"?2:0);
     if(typeof result!=="string"){
       assert.equal(result.paymentSubmitted,false);assert.equal(result.orderSubmitted,false);
-      if(outcome==="prepared"){assert.equal(result.shippingMatches,true);assert.deepEqual(result.items,[{supplierSku:"DY0007",quantity:2}]);}
+      if(outcome==="prepared"){assert.equal(result.shippingMatches,true);assert.deepEqual(result.items,[{supplierSku:requested,quantity:2}]);}
     }
   } finally {for(const context of contexts)await context.close();}
 }
 try{
   let failures=0;
-  for(const width of [1440,390])for(const scenario of ["oldEntry","parentVariant","parentBlocked","parentDisabled","parentChanged","existingCart","deniedProduct","secondMissing","backorder","lateRotation","initialLink","hydrating","lateMfa","vanishingLink","lateChallenge","domainRotation","denied","limited","unauthorized","rotation","rotateCleanup","expired","persistentLink","normal","cleanup","occupied","reverted","changed","challenge","mfa"]){
+  for(const width of [1440,390])for(const scenario of ["parentOther","parentOtherAmbiguous","parentOtherWrongSize","packReverted","oldEntry","parentVariant","parentBlocked","parentDisabled","parentChanged","existingCart","deniedProduct","secondMissing","backorder","lateRotation","initialLink","hydrating","lateMfa","vanishingLink","lateChallenge","domainRotation","denied","limited","unauthorized","rotation","rotateCleanup","expired","persistentLink","normal","cleanup","occupied","reverted","changed","challenge","mfa"]){
     try{await exercise(scenario,width);}catch(error){console.error(error);failures++;}
   }
   assert.equal(failures,0);

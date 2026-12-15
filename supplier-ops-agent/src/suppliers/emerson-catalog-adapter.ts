@@ -118,7 +118,9 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
       // The cart reader must close its browser before throwing positive pre-mutation session expiry.
       // Then the existing once-only renewal can launch separately without nesting browser leases.
       const prepare = (cookie: string, page?: import("playwright").Page) => this.#prepareCart(command, cookie, page);
-      return await this.#withSessionRenewal(prepare, undefined, prepare);
+      const result = await this.#withSessionRenewal(prepare, undefined, prepare);
+      if (result.status === "blocked") this.#rememberRefusal(result.reason);
+      return result;
     } catch (error) {
       if (error instanceof SupplierAdapterError) {
         if (error.kind === "two_factor_required") return cartPrepareReceipt(command, "blocked", "two_factor_required");
@@ -135,11 +137,13 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     if (!this.#session.available && !this.#canAuthenticate()) return "auth_required";
     const { testEmersonCart, testSignedInEmersonCart } = await import("./emerson-cart-adapter.ts");
     try {
-      return await this.#withSessionRenewal(
+      const result = await this.#withSessionRenewal(
         cookie => testEmersonCart(cookie, this.#launchCartBrowser, capture, observe, this.#cartSession()),
         observe,
         (_cookie, page) => testSignedInEmersonCart(page, capture, observe, this.#session.browser()),
       );
+      this.#rememberRefusal(result);
+      return result;
     } catch (error) {
       if (error instanceof EmersonSessionExpiredError) return "auth_required";
       if (error instanceof SupplierAdapterError && (!this.#renewalFailure || this.#renewalFailure.retryAt <= this.#now())) this.#rememberRenewalFailure(error);
@@ -176,6 +180,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     if (this.#refreshPending) return "unavailable";
     if (!this.#session.available) return "saved_session_missing";
     try {
+      this.#respectRefusal();
       const session = this.#session.header(this.#catalogUrls[0]);
       // Use the inventory account check directly. Inspecting a stored session
       // must never enter the password-renewal or cart-preparation paths.
@@ -184,6 +189,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     } catch (error) {
       if (error instanceof EmersonSessionExpiredError) return "saved_session_expired";
       if (!(error instanceof SupplierAdapterError)) return "unavailable";
+      this.#rememberRefusal(error.kind);
       if (error.kind === "two_factor_required") return "mfa_required";
       if (error.kind === "verification_required") return "challenge_required";
       return error.authIssue === "existing_session_unverified" ? "saved_session_unconfirmed" : "unavailable";
@@ -287,11 +293,11 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     });
 
     if (response.status === 401) throw new EmersonSessionExpiredError(this.supplier.id);
-    if (response.status === 403) {
+    if (response.status === 403 || response.status === 429) {
       throw new SupplierAdapterError(
         this.supplier.id,
         "verification_required",
-        `${this.supplier.name} session expired and needs one browser reconnection`,
+        `${this.supplier.name} declined the catalog request`, "challenge_required",
       );
     }
     if (!response.ok) {
@@ -341,6 +347,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
 
   async #withSessionRenewal<T>(read: (cookie: string) => Promise<T>, observe?: ObserveSignIn,
     useVerifiedPage?: (cookie: string, page: import("playwright").Page) => Promise<T>): Promise<T> {
+    this.#respectRefusal();
     const previous = this.#session.version;
     // A browser queue alone cannot protect an HTTP read or a cart starting
     // while inventory is renewing. Join that attempt, including its refusal.
@@ -348,6 +355,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     if (!pending && this.#session.available) {
       try { return await read(this.#session.header(this.#storefront())); }
       catch (error) {
+        if (error instanceof SupplierAdapterError && !(error instanceof EmersonSessionExpiredError)) this.#rememberRefusal(error.kind);
         if (!(error instanceof EmersonSessionExpiredError) || !this.#canAuthenticate()) throw error;
       }
     }
@@ -397,6 +405,25 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     }
     try { await this.#refreshPending; }
     finally { this.#refreshPending = undefined; }
+  }
+
+  // A refusal observed on any job applies to this account. A second SKU,
+  // cart test or account inspection cannot cause another request in the hold.
+  // The database separately stops unattended work until staff reverify access.
+  #rememberRefusal(reason?: string) {
+    const mfa = reason === "two_factor_required" || reason === "mfa_required";
+    if (!mfa && reason !== "challenge_required" && reason !== "verification_required") return;
+    if (this.#renewalFailure && this.#renewalFailure.retryAt > this.#now()
+        && ["challenge_required","mfa_required"].includes(this.#renewalFailure.authIssue)) return;
+    this.#rememberRenewalFailure(new SupplierAdapterError(this.supplier.id, mfa ? "two_factor_required" : "verification_required",
+      "Emerson verification required", mfa ? "mfa_required" : "challenge_required"));
+  }
+
+  #respectRefusal() {
+    const stop = this.#renewalFailure;
+    if (stop && stop.retryAt > this.#now() && ["challenge_required","mfa_required"].includes(stop.authIssue)) {
+      throw new SupplierAdapterError(this.supplier.id, stop.kind, "Emerson verification required", stop.authIssue);
+    }
   }
 
   #rememberRenewalFailure(error: unknown) {
@@ -689,7 +716,12 @@ async function authenticateEmersonPage(input: EmersonLoginInput,
       for (let observation = 0; observation < 140 && Date.now() < observationDeadline; observation += 1) {
         assertAccountUrl();
         const activeChallenge = await challenge();
-        if (activeChallenge) throw new SupplierAdapterError(input.supplierId, activeChallenge, "Emerson account verification is required");
+        if (activeChallenge) {
+          const visibleText = await accountPage.locator("body").innerText({ timeout: 2_000 }).catch(() => "");
+          visibleNotice = classifySignInNotice(visibleText) ?? visibleNotice;
+          throw new SupplierAdapterError(input.supplierId, activeChallenge, "Emerson account verification is required",
+            activeChallenge === "two_factor_required" ? "mfa_required" : "challenge_required");
+        }
         assertNoRefusal();
         const accountVisible = await verifyAccount();
         if (accountVisible) { accountVerified = true; break; }
@@ -1011,6 +1043,7 @@ export function emersonLoginPageErrorCategory(text: string): "none" | "credentia
 
 export function emersonChallengeCode(text: string, visibleChallenge = false): "two_factor_required" | "verification_required" | null {
   if (/\b(two.factor|2fa|mfa|verification code|authenticator code|one.time (?:code|passcode))\b/i.test(text)) return "two_factor_required";
+  if (/access (?:has been )?(?:denied|blocked)|too many (?:requests|attempts)|rate limit(?:ed| exceeded)|account (?:is |has been )?(?:temporarily )?(?:locked|suspended)/i.test(text)) return "verification_required";
   if (visibleChallenge || /complete (?:the )?captcha|captcha (?:challenge|required)|verify (?:that )?you are human|i.m not a robot|unusual traffic/i.test(text)) return "verification_required";
   return null;
 }
@@ -1166,12 +1199,13 @@ export async function readRenderedEmersonCatalog(
       await session.verified(catalogPage);
     }
     const search = new URL(catalogUrl);
-    if (session && search.pathname === "/shop" && search.searchParams.get("query") === '"DY0007"'
-        && records.length === 1 && records[0].sku === "DY0001" && await productLinks.count() === 1) {
+    const exact = /^"([A-Za-z0-9][A-Za-z0-9._-]{0,79})"$/.exec(search.searchParams.get("query") ?? "")?.[1];
+    if (session && search.pathname === "/shop" && exact && records.length === 1 && typeof records[0].sku === "string"
+        && records[0].sku.toUpperCase() !== exact.toUpperCase() && await productLinks.count() === 1) {
       const href = await productLinks.first().getAttribute("href");
       if (!href) return { responseUrl: catalogPage.url(), records: [] };
       const { readEmersonPackStock } = await import("./emerson-cart-adapter.ts");
-      const pack = await readEmersonPackStock(catalogPage, href, "DY0007");
+      const pack = await readEmersonPackStock(catalogPage, href, exact, records[0].sku);
       if (pack && !(await createEmersonAccountVerifier(catalogPage, supplierId)())) {
         throw new SupplierAdapterError(supplierId, "parse_failed", "Emerson account unconfirmed for package", "existing_session_unverified");
       }

@@ -168,7 +168,9 @@ function providerHarness(options: { shopStatus?: number; passwordPrompt?: boolea
         if (kind === "ancestors") return [loc("card")];
         return [self];
       },
-      innerText: async () => kind === "signin" ? "Sign in" : kind === "profile" ? (++profileReads === 1 ? "undefined" : "Sample Account") : kind === "body" ? options.challenge ?? "Account catalog" : kind === "code" ? sku : kind === "stateoption" ? "Virginia"
+      innerText: async () => kind === "option" ? "300 tablets"
+        : kind === "package" ? (sku === "DY0007" ? "300 tablets" : "150 tablets")
+        : kind === "signin" ? "Sign in" : kind === "profile" ? (++profileReads === 1 ? "undefined" : "Sample Account") : kind === "body" ? options.challenge ?? "Account catalog" : kind === "code" ? sku : kind === "stateoption" ? "Virginia"
         : kind === "recipient" ? "Test Recipient" : kind === "address" ? `${options.shippingMismatch ? "2" : "1"} Example Street - Richmond, Virginia 23220` : "",
       getAttribute: async (attribute: string) => {
         if (kind === "searchlink") return "/products/detail/perfect-amino/DY0001";
@@ -274,7 +276,7 @@ function providerHarness(options: { shopStatus?: number; passwordPrompt?: boolea
       if (role === "heading") return loc("heading");
       if (matches(settings.name, "Toggle profile account settings")) return loc("profile");
       if (role === "button" && matches(settings.name, `Cart (${cart.reduce((sum, row) => sum + row.quantity, 0)})`)) return loc("cartbutton");
-      if (role === "menuitemradio" && matches(settings.name, "300 tablets")) return loc("option");
+      if (role === "menuitemradio" && (!settings.name || matches(settings.name, "300 tablets"))) return loc("option");
       if (role === "spinbutton") return loc("cartwidget");
       if (role === "link" && matches(settings.name, "View cart")) return loc("viewcart");
       if (role === "checkbox") return loc("billing");

@@ -460,3 +460,24 @@ function authenticatedCatalogHtml(): string {
   const encoded = Buffer.from(encodeURIComponent(JSON.stringify(state)), "utf8").toString("base64");
   return `<html><head><meta name="apollo-state" content="${encoded}"/></head><body>My account</body></html>`;
 }
+
+test("a supplier refusal pauses other jobs on the same account without resubmitting a login", async () => {
+  for (const [status,text] of [[403,""],[429,""],[200,"Access denied"],[200,"Account is locked"],[200,"Too many requests"]] as const) {
+    let now = 5, reads = 0, logins = 0, browser = 0;
+    const adapter = new EmersonCatalogSupplierAdapter(emerson, {
+      nowImpl: () => now, cookieHeader: "session=fixture", username: "staff", password:"fixture",
+      fetchImpl: async () => { reads++; return new Response('<input type="password"><p>'+text+'</p>', {status}); },
+      renderCatalogImpl: async () => { browser++; throw new Error("must not launch"); },
+      authenticateSessionImpl: async () => { logins++; throw new Error("must not sign in"); },
+    });
+    await assert.rejects(adapter.lookupProduct("ABC"),{ kind:"verification_required" });
+    now += 240000;
+    assert.equal(await adapter.testCart(),"challenge_required");
+    assert.equal(await adapter.inspectSavedSession(),"challenge_required");
+    await assert.rejects(adapter.lookupProduct("DEF"),{ kind:"verification_required" });
+    assert.deepEqual([reads,logins,browser],[1,0,0]);
+    now += 60001; // Status checks do not extend the hold.
+    await assert.rejects(adapter.lookupProduct("DEF"),{kind:"verification_required"});
+    assert.deepEqual([reads,logins,browser],[2,0,0]);
+  }
+});
