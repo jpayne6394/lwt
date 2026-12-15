@@ -1,3 +1,4 @@
+import { pinnedEmersonAccount } from "./emerson-account.ts";
 import { defaultPublicCatalogConfig } from "./public-catalog-adapter.ts";
 import { defaultWebsiteConfig, mergeWebsiteConfig } from "./portal-defaults.ts";
 import type { SupplierConfig } from "./types.ts";
@@ -18,6 +19,15 @@ export function describeSupplierAuthConfiguration(
   supplier: SupplierConfig,
   env: NodeJS.ProcessEnv = process.env,
 ): SupplierAuthConfiguration {
+  const orders = supplier.id === "emerson-ecologics" ? pinnedEmersonAccount(env) : undefined;
+  if (orders) {
+    return {
+      supplierKey: supplier.id, mode: "supplier_account", usernameConfigured: Boolean(orders.username),
+      passwordConfigured: Boolean(orders.password), sessionConfigured: false,
+      automaticReauthenticationSupported: Boolean(orders.password),
+      refreshedSessionPersistence: orders.password ? "process_memory_only" : "not_supported",
+    };
+  }
   const suffix = supplier.id.toUpperCase().replace(/[^A-Z0-9]+/g, "_");
   let override: WebsiteAdapterConfig = {};
   try {

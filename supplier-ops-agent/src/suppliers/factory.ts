@@ -1,3 +1,4 @@
+import { pinnedEmersonAccount } from "./emerson-account.ts";
 import { JsonFeedSupplierAdapter } from "./json-feed-adapter.ts";
 import { EmersonCatalogSupplierAdapter, parseEmersonCatalogUrls } from "./emerson-catalog-adapter.ts";
 import type { SupplierAdapter, SupplierConfig } from "./types.ts";
@@ -7,6 +8,14 @@ import { defaultPublicCatalogConfig, PublicCatalogSupplierAdapter } from "./publ
 
 export function createAdaptersFromEnv(suppliers: SupplierConfig[], env: NodeJS.ProcessEnv = process.env): SupplierAdapter[] {
   return suppliers.map((supplier) => {
+    const orders = supplier.id === "emerson-ecologics" ? pinnedEmersonAccount(env) : undefined;
+    if (orders) {
+      return new EmersonCatalogSupplierAdapter(supplier, {
+        ...orders,
+        catalogUrls: parseEmersonCatalogUrls(env.SUPPLIER_CATALOG_URLS_EMERSON_ECOLOGICS),
+      });
+    }
+
     const suffix = toEnvSuffix(supplier.id);
     const feedUrl = env[`SUPPLIER_FEED_URL_${suffix}`] ?? (supplier.sourceEnvVar ? env[supplier.sourceEnvVar] : undefined);
 
