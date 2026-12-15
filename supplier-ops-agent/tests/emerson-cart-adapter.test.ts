@@ -569,3 +569,45 @@ test("a failed document alone, verification and rate limits never authorize sign
     assert.equal(harness.events.includes("add:DY0007"), false);
   }
 });
+
+for (const denied of [false, true]) {
+  test("cart waits for an in-flight inventory renewal " + (denied ? "and stops on refusal" : "before its first read"), async () => {
+    let began!: () => void, finish!: () => void;
+    const started = new Promise<void>(resolve => { began = resolve; });
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    let renewals = 0, reads = 0;
+    const cartReads: string[] = [];
+    const adapter = new EmersonCatalogSupplierAdapter(supplier, {
+      cookieHeader: "session=expired", username: "fixture", password: "fixture",
+      fetchImpl: async (_url, init) => {
+        reads++;
+        const fresh = new Headers(init?.headers).get("cookie") === "session=fresh";
+        return new Response(fresh ? "<html></html>" : '<input type="password">');
+      },
+      renderCatalogImpl: async url => ({ responseUrl: url, records: [] }),
+      authenticateSessionImpl: async () => {
+        renewals++;
+        began();
+        await pending;
+        if (denied) throw new SupplierAdapterError(supplier.id, "verification_required", "verification required");
+        return "session=fresh";
+      },
+      prepareCartImpl: async (c, header) => {
+        cartReads.push(header === "session=fresh" ? "fresh" : "stale");
+        return cartPrepareReceipt(c, "blocked", "unexpected_existing_cart");
+      },
+    });
+    const inventory = adapter.lookupProduct("DY0007").then(() => "ok", () => "blocked");
+    await Promise.race([started, inventory.then(() => assert.fail("no inventory renewal"))]);
+    const cart = adapter.prepareCart(command);
+    const otherLookup = adapter.lookupProduct("DY0007").then(() => "ok", () => "blocked");
+    const inspection = adapter.inspectSavedSession();
+    finish();
+    assert.equal((await cart).reason, denied ? "verification_required" : "unexpected_existing_cart");
+    assert.equal(await inspection, "unavailable");
+    assert.deepEqual(await Promise.all([inventory, otherLookup]), denied ? ["blocked", "blocked"] : ["ok", "ok"]);
+    assert.deepEqual(cartReads, denied ? [] : ["fresh"]);
+    assert.equal(renewals, 1);
+    assert.equal(reads, denied ? 1 : 3);
+  });
+}

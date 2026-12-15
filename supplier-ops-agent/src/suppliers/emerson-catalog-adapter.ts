@@ -160,6 +160,8 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   }
 
   async inspectSavedSession(observe?: ObserveSignIn): Promise<import("./emerson-session-view.ts").SavedEmersonSessionStatus> {
+    // Inspection is read-only. Never probe the previous session mid-renewal.
+    if (this.#refreshPending) return "unavailable";
     if (!this.#session.available) return "saved_session_missing";
     try {
       const session = this.#session.header(this.#catalogUrls[0]);
@@ -303,10 +305,12 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     const challenge = emersonChallengeCode(visibleText);
     if (challenge) throw new SupplierAdapterError(this.supplier.id, challenge, "Emerson account verification is required");
     if (requiresSignIn(html, responseUrl)) {
-      throw new EmersonSessionExpiredError(this.supplier.id);
-    }
-
-    if (hasApolloState(html)) {
+      // A server-rendered /shop link can be replaced by the signed-in header.
+      // Confirm it in the browser before requesting a credential renewal.
+      if (!this.#canAuthenticate() || new URL(responseUrl).pathname !== "/shop" || hasEmersonPasswordInput(html)) {
+        throw new EmersonSessionExpiredError(this.supplier.id);
+      }
+    } else if (hasApolloState(html)) {
       const legacyRecords = recordsFromState(parseApolloState(html, this.supplier.id));
       const legacyHasExpectedSku = !expectedSku || legacyRecords.some(
         (record) => cleanString(record.sku).toUpperCase() === expectedSku.toUpperCase(),
@@ -326,14 +330,19 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   async #withSessionRenewal<T>(read: (cookie: string) => Promise<T>, observe?: ObserveSignIn,
     useVerifiedPage?: (cookie: string, page: import("playwright").Page) => Promise<T>): Promise<T> {
     const previous = this.#session.version;
-    if (this.#session.available) {
+    // A browser queue alone cannot protect an HTTP read or a cart starting
+    // while inventory is renewing. Join that attempt, including its refusal.
+    const pending = this.#refreshPending;
+    if (!pending && this.#session.available) {
       try { return await read(this.#session.header()); }
       catch (error) {
         if (!(error instanceof EmersonSessionExpiredError) || !this.#canAuthenticate()) throw error;
       }
     }
     let pageResult: { value: T } | { error: unknown } | undefined;
-    if (this.#session.version === previous) {
+    if (pending) {
+      await pending;
+    } else if (this.#session.version === previous) {
       await this.#refreshSession(observe, useVerifiedPage && (async (header, page) => {
         // Finish the cart before the login browser closes. Keep cart errors
         // separate from login errors so a cart mutation is never replayed.
@@ -729,7 +738,9 @@ async function authenticateEmersonPage(input: EmersonLoginInput,
         do {
           assertNoRefusal();
           if (await verifyCatalog()) { accountVerified = true; break; }
-          if (requiresSignIn("", catalog.url()) || await catalog.locator('a[href="/login"]').filter({ hasText: /^Sign in$/i }).first().isVisible()) break;
+          // The storefront's initial Sign in link is provisional here too.
+          // Keep observing this page within the existing post-submit deadline.
+          if (requiresSignIn("", catalog.url()) || await catalog.locator('input[type="password"]').first().isVisible()) break;
           await new Promise(resolve => setTimeout(resolve, 250));
         } while (Date.now() < stopAt);
         console.info("[supplier-sign-in] Storefront account confirmed", accountVerified);
@@ -1039,12 +1050,19 @@ export function createEmersonAccountVerifier(page: import("playwright").Page, su
 export async function waitForEmersonAccountHeader(page: import("playwright").Page, supplierId: string, deadline: number): Promise<boolean> {
   const verify = createEmersonAccountVerifier(page, supplierId);
   const profile = page.getByRole("button", { name: "Toggle profile account settings", exact: true });
+  const signIn = page.locator('a[href="/login"]:visible').filter({ hasText: /^\s*Sign in\s*$/i }).first();
+  let settlingUntil: number | undefined;
   for (;;) {
     if (await verify()) return true;
-    if (requiresSignIn("", page.url()) || !(await profile.isVisible().catch(() => false))) return false;
-    const signIn = page.locator('a[href="/login"]').filter({ hasText: /^\s*Sign in\s*$/i }).first();
-    if (await signIn.isVisible().catch(() => false) || await page.locator('input[type="password"]').first().isVisible().catch(() => false)) return false;
-    const remaining = deadline - Date.now();
+    if (requiresSignIn("", page.url()) || await page.locator('input[type="password"]').first().isVisible().catch(() => false)) return false;
+    // During storefront startup, the public link can precede the signed-in
+    // header. Observe only this page, bounded by the original deadline.
+    const provisional = await signIn.isVisible().catch(() => false);
+    if (provisional) settlingUntil ??= Math.min(deadline, Date.now() + 2_000);
+    const hasProfile = await profile.isVisible().catch(() => false);
+    if (!hasProfile && !settlingUntil) return false;
+    const stopAt = hasProfile && !provisional ? deadline : (settlingUntil ?? deadline);
+    const remaining = stopAt - Date.now();
     if (remaining <= 0) return false;
     await new Promise(resolve => setTimeout(resolve, Math.min(250, remaining)));
     if (Date.now() >= deadline) return false;
@@ -1120,12 +1138,21 @@ export async function readRenderedEmersonCatalog(
 
     await requireEmersonSession(catalogPage, supplierId, 30_000);
     if (document?.status() === 401) throw new SupplierAdapterError(supplierId, "parse_failed", "Emerson account not confirmed", "existing_session_unverified");
-    await session?.verified(catalogPage);
+    const accountUrl = catalogPage.url();
 
     const productLinks = catalogPage.locator('a[data-testid="go-to-pdp"]');
     progress("catalog_readback");
     await productLinks.first().waitFor({ state: "visible", timeout: 20_000 }).catch(() => undefined);
     const records = await catalogPage.$$eval('a[data-testid="go-to-pdp"]', renderedEmersonRecords);
+    // Product loading can rotate the existing session after the header
+    // appears. Recheck account proof, then hand off before releasing the browser.
+    if (session) {
+      if (catalogPage.url() !== accountUrl || !(await createEmersonAccountVerifier(catalogPage, supplierId)())
+          || catalogPage.url() !== accountUrl) {
+        throw new SupplierAdapterError(supplierId, "parse_failed", "Emerson account changed while loading products", "existing_session_unverified");
+      }
+      await session.verified(catalogPage);
+    }
     return { responseUrl: catalogPage.url(), records };
   } catch (error) {
     failed = true;
@@ -1191,6 +1218,10 @@ export function parseEmersonCatalogUrls(value: string | undefined): string[] | u
   return urls?.length ? urls : undefined;
 }
 
+function hasEmersonPasswordInput(html: string): boolean {
+  return /<input\b[^>]*type=["']password["']/i.test(html);
+}
+
 export function requiresSignIn(html: string, responseUrl: string): boolean {
   let pathname = "";
   try {
@@ -1201,7 +1232,7 @@ export function requiresSignIn(html: string, responseUrl: string): boolean {
   return (
     /^\/login\/?$/i.test(pathname) ||
     /<a\b[^>]*href=["']\/login["'][^>]*>\s*Sign in\s*<\/a>/i.test(html) ||
-    /<input\b[^>]*type=["']password["']/i.test(html)
+    hasEmersonPasswordInput(html)
   );
 }
 

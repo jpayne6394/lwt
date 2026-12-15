@@ -10,7 +10,7 @@ const input = { username: "private-account", password: "private-password", suppl
 function browserHarness(options: { beforeText?: string; afterText?: string; redirect?: string;
   reply?: { path: string; body?: unknown; status?: number }; challengeFrame?: boolean; checkbox?: boolean; failure?: Error; accountMarker?: boolean;
   contextFailure?: Error; navigationFailure?: Error; loginHttpStatus?: number; emptyCookies?: boolean; closeFailure?: Error;
-  currentProfile?: boolean; accountLink?: boolean; signOutLink?: boolean; signedIn?: boolean; stayOnLogin?: boolean;
+  delayedStorefront?: boolean; currentProfile?: boolean; accountLink?: boolean; signOutLink?: boolean; signedIn?: boolean; stayOnLogin?: boolean;
   semanticLabels?: boolean; legacyFields?: boolean; emailMissing?: boolean; passwordMissing?: boolean; signInMissing?: boolean; profileText?: string;
   failureAt?: "fill_email" | "fill_password" | "press_sign_in"; emailEnabled?: boolean; emailEditable?: boolean;
   passwordEnabled?: boolean; passwordEditable?: boolean; signInEnabled?: boolean; beforeSubmitChallenge?: string;
@@ -24,7 +24,7 @@ function browserHarness(options: { beforeText?: string; afterText?: string; redi
   clearValuesOnCookieDismiss?: boolean; dialogRead?: Promise<string> } = {}) {
   const events: string[] = [];
   const dialogInspectionTimeouts: number[] = [];
-  let pageCount = 0;
+  let pageCount = 0, storefrontChecks = 0;
   const listeners = new Map<string, (value: unknown) => void>();
   let submitted = Boolean(options.signedIn), menuOpened = false, passwordFilled = false;
   let emailValue = "", passwordValue = "", emailFills = 0, reset = false, failedAction = false;
@@ -41,6 +41,13 @@ function browserHarness(options: { beforeText?: string; afterText?: string; redi
     if (selector === "#password") return options.legacyFields !== false && !(options.replaceAfterEmail && emailFills) && !options.passwordMissing;
     if (selector === "label:Email") return Boolean(options.semanticLabels || options.replaceAfterEmail && emailFills) && !options.emailMissing;
     if (selector === "label:Password") return Boolean(options.semanticLabels || options.replaceAfterEmail && emailFills) && !options.passwordMissing;
+    if (options.delayedStorefront && url.endsWith("/shop")) {
+      if (selector === 'a[href="/login"]') return storefrontChecks === 1;
+      if (selector === '[aria-label="Account Dropdown"]' && ++storefrontChecks === 1) {
+        events.push("provisional:Sign in");
+        return false;
+      }
+    }
     if (selector === '[aria-label="Account Dropdown"]') return submitted && !options.currentProfile && options.accountMarker !== false;
     if (selector === 'a[href="/account"]') return submitted && menuOpened && options.accountLink !== false;
     if (selector === 'a[href="/logout?scope=emerson-logout"]') return submitted && menuOpened && options.signOutLink !== false;
@@ -799,4 +806,14 @@ test("visible submit feedback is classified on the login screen before leaving i
       assert.equal(harness.events.some(event => /shop|read-verified-session/.test(event)), false);
     });
   }
+});
+
+test("a provisional public link after credential submission waits for the account without resubmission", async ctx => {
+  let now = Date.now();
+  ctx.mock.method(Date, "now", () => now += harness.events.includes("activate:Sign in") ? 5_000 : 500);
+  const harness = browserHarness({ delayedStorefront: true, stayOnLogin: true, reply: { path: "/login" } });
+  assert.equal(await signInEmersonWithCredentials(input, harness.launch), "session=private-renewed-cookie");
+  assert.deepEqual(harness.events.filter(event => /Sign in|read-verified-session/.test(event)),
+    ["activate:Sign in", "provisional:Sign in", "read-verified-session"]);
+  assert.equal(harness.pageCount(), 1);
 });

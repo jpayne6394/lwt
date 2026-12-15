@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { chromium, type Browser } from "playwright";
 import { EmersonCatalogSupplierAdapter, readRenderedEmersonCatalog } from "../src/suppliers/emerson-catalog-adapter.ts";
+import { createSerializedSupplierBrowserLauncher } from "../src/suppliers/browser-launcher.ts";
 import type { SupplierCartPrepareCommand } from "../src/suppliers/cart-preparation.ts";
 
 const command: SupplierCartPrepareCommand = { protocolVersion:"supplier_cart_prepare_v1",
@@ -15,9 +16,13 @@ const browser = await chromium.launch({executablePath:process.env.CHROMIUM_BIN,h
   args:["--disable-background-networking","--host-resolver-rules=MAP * ~NOTFOUND"]});
 
 async function exercise(scenario:string, width:number) {
-  const rotate=scenario==="rotation" || scenario==="rotateCleanup" || scenario==="domainRotation";
+  const overlap=scenario==="lateRotation";
+  const lateGrid=overlap || scenario==="lateChallenge";
+  const rotate=overlap || scenario==="rotation" || scenario==="rotateCleanup" || scenario==="domainRotation";
   const cleanup=scenario==="cleanup" || scenario==="rotateCleanup";
-  const inventoryFirst=scenario==="normal" || rotate;
+  const inventoryFirst=scenario==="normal" || rotate || scenario==="initialLink";
+  let inventoryStarted!:()=>void;
+  const started = new Promise<void>(resolve=>{inventoryStarted=resolve;});
   const refused: Record<string,number>={denied:403,limited:429,unauthorized:401};
   let adds=0, removes=0, renewals=0, shippingVisits=0, pages=0, wrong=false;
   const denied:string[]=[];
@@ -27,6 +32,9 @@ async function exercise(scenario:string, width:number) {
     contexts.push(context);
     const page=await context.newPage();
     const first=++pages===1;
+    if(inventory && lateGrid) await page.exposeFunction("finishGrid",async()=>{
+      await context.addCookies([{url:"https://emersonecologics.com/",name:"session",value:"updated",httpOnly:true,secure:true}]);
+    });
     // Page routes take priority over the worker's context route. No passthrough.
     await page.route("**/*",async route=>{
       const url=new URL(route.request().url());
@@ -41,6 +49,15 @@ async function exercise(scenario:string, width:number) {
       }
       if(inventory){
         if(url.pathname!=="/shop" || url.searchParams.get("query")!=='"DY0007"') { denied.push("wrong inventory lookup");return route.abort(); }
+        inventoryStarted();
+        if(lateGrid) return html(`<button aria-label="Account Dropdown">Account</button>
+          <div id="grid" hidden aria-busy="false"><a aria-label="Example" data-testid="go-to-pdp"
+           href="/products/detail/pack/DY0007">Example</a><span data-testid="aviary-dropdown-button-base">300 tablets</span>
+           <button>Add to cart</button></div>
+          <script>setTimeout(async()=>{await finishGrid();
+            ${overlap?"":"document.querySelector('button').textContent='Enter verification code';"}
+            document.getElementById('grid').hidden=false;
+          },600)</script>`);
         if(scenario==="domainRotation") await context.addCookies([{domain:".emersonecologics.com",path:"/",name:"session",value:"updated",httpOnly:true,secure:true}]);
         else if(rotate) await context.addCookies([{url:url.origin+"/",name:"session",value:"updated",httpOnly:true,secure:true}]);
         return html('<button aria-label="Account Dropdown">Account</button><div aria-busy="false">'+
@@ -53,11 +70,15 @@ async function exercise(scenario:string, width:number) {
       }
       const login='<input type="password">';
       if(first && scenario==="expired")return html(login,401);
+      if(first && scenario==="persistentLink")return html('<a href="/login">Sign in</a>');
       if(scenario==="challenge")return html(login+'Verify you are human',403);
       if(scenario==="mfa")return html(login+'Enter verification code');
       if(scenario==="occupied")return html('<button aria-label="Account Dropdown">Account</button><button>Cart (1)</button>');
       const header='<button aria-label="Account Dropdown">Account</button><button id="cart" onclick="document.querySelector(\'aside\').hidden=false">Cart (0)</button><aside hidden><span>Your cart is empty</span></aside>';
       if(url.pathname==="/shop"){
+        if(first && !url.search && (scenario==="hydrating" || scenario==="lateMfa" || scenario==="vanishingLink"))
+          return html(`<a href="/login">Sign in</a><div hidden id="account">${scenario==="hydrating"?header:scenario==="lateMfa"?"Enter verification code":""}</div>
+            <script>setTimeout(()=>{document.querySelector('a').remove();document.getElementById('account').hidden=false;},450)</script>`);
         if(!url.search)return html(header);
         return html(header+'<a data-testid="go-to-pdp" href="/products/detail/pack/DY0001">Example</a>');
       }
@@ -105,14 +126,16 @@ async function exercise(scenario:string, width:number) {
       addCookies: async (cookies: Parameters<typeof context.addCookies>[0]) => {
         await context.addCookies(cookies);
         const stored=await context.cookies("https://emersonecologics.com/shop");
-        assert.deepEqual(stored.filter(c=>c.name==="session").map(c=>c.value), [rotate&&!inventory?"updated":"fixture"]);
+        if(!overlap || inventory) assert.deepEqual(stored.filter(c=>c.name==="session").map(c=>c.value), [rotate&&!inventory?"updated":"fixture"]);
         cookieReads++;
       },
       newPage:async()=>page,route:context.route.bind(context)}),
-      close:async()=>context.close()} as unknown as Browser;
+      once:()=>{},isConnected:()=>false,close:async()=>context.close()} as unknown as Browser;
   };
+  const queued = createSerializedSupplierBrowserLauncher(mode=>launch(mode==="managed"));
   const adapter = new EmersonCatalogSupplierAdapter(supplier,{cookieHeader:"session=fixture",username:"example",password:"example",
     fetchImpl:async()=>{
+      if(scenario==="initialLink")return new Response('<a href="/login">Sign in</a>');
       if(!refused[scenario])return new Response("<html></html>");
       const catalog={
         "Product:p":{__typename:"Product",id:"p",name:"Example",brand:{__ref:"Brand:b"},availableOrMasterVariant:{__ref:"Variant:v"}},
@@ -122,11 +145,11 @@ async function exercise(scenario:string, width:number) {
       const state=Buffer.from(encodeURIComponent(JSON.stringify(catalog))).toString("base64");
       return new Response('<meta name="apollo-state" content="'+state+'"/>');
     },
-    renderCatalogImpl:(url,cookie,id,observe,session)=>readRenderedEmersonCatalog(url,cookie,id,()=>launch(true),observe,session),
-    launchCartBrowserImpl:()=>launch(),
+    renderCatalogImpl:(url,cookie,id,observe,session)=>readRenderedEmersonCatalog(url,cookie,id,()=>queued("managed"),observe,session),
+    launchCartBrowserImpl:()=>queued("portable"),
     authenticateSessionImpl:async(_input,usePage)=>{
       renewals++;
-      if(scenario!=="expired"||renewals>1)throw new Error("unexpected renewal");
+      if(!["expired","persistentLink"].includes(scenario)||renewals>1)throw new Error("unexpected renewal");
       assert.ok(usePage);
       const page=await open();
       await page.goto("https://emersonecologics.com/shop");
@@ -151,21 +174,34 @@ async function exercise(scenario:string, width:number) {
       console.log({scenario,width,account,cart,notices,adds,renewals});
       return;
     }
+    if(scenario==="lateChallenge"){
+      await assert.rejects(adapter.lookupProduct("DY0007",{dryRun:true}),{kind:"two_factor_required"});
+      assert.deepEqual([renewals,adds,cookieReads,denied.length],[0,0,1,0]);
+      console.log({scenario,width,outcome:"two_factor_required",adds,renewals});
+      return;
+    }
+    let waiting:ReturnType<typeof adapter.prepareCart>|undefined;
     if(inventoryFirst){
-      const product=await adapter.lookupProduct("DY0007",{dryRun:true});
+      const lookup=adapter.lookupProduct("DY0007",{dryRun:true});
+      if(overlap){
+        await Promise.race([started,lookup.then(()=>assert.fail("inventory never started"))]);
+        waiting=adapter.prepareCart(command);
+      }
+      const product=await lookup;
       assert.equal(product?.stockStatus,"in_stock");
       assert.equal(product?.sku,"DY0007");
       assert.match(product!.title,/300 tablets/);
     }
-    const result=cleanup?await adapter.testCart():await adapter.prepareCart(command);
+    const result=cleanup?await adapter.testCart():await (waiting??adapter.prepareCart(command));
     const outcome=typeof result==="string"?result:result.reason??result.status;
-    const expected:Record<string,string>={domainRotation:"prepared",rotation:"prepared",rotateCleanup:"passed",cleanup:"passed",expired:"prepared",normal:"prepared",challenge:"verification_required",
+    const expected:Record<string,string>={lateRotation:"prepared",hydrating:"prepared",initialLink:"prepared",
+      lateMfa:"two_factor_required",vanishingLink:"auth_required",domainRotation:"prepared",rotation:"prepared",rotateCleanup:"passed",cleanup:"passed",expired:"prepared",persistentLink:"prepared",normal:"prepared",challenge:"verification_required",
       mfa:"two_factor_required",occupied:"unexpected_existing_cart",changed:"unexpected_existing_cart",reverted:"variant_mismatch"};
     console.log({scenario,width,outcome,renewals,adds,removes,shippingVisits,cookieReads});
     assert.equal(cookieReads,inventoryFirst?2:1);
     assert.deepEqual(denied,[]);assert.equal(wrong,false);
     assert.equal(outcome,expected[scenario]);
-    assert.equal(renewals,Number(scenario==="expired"));
+    assert.equal(renewals,Number(["expired","persistentLink"].includes(scenario)));
     assert.equal(adds,Number(["passed","prepared"].includes(outcome)));
     assert.equal(removes,Number(outcome==="passed"));
     assert.equal(shippingVisits,outcome==="prepared"?2:0);
@@ -177,7 +213,7 @@ async function exercise(scenario:string, width:number) {
 }
 try{
   let failures=0;
-  for(const width of [1440,390])for(const scenario of ["domainRotation","denied","limited","unauthorized","rotation","rotateCleanup","expired","normal","cleanup","occupied","reverted","changed","challenge","mfa"]){
+  for(const width of [1440,390])for(const scenario of ["lateRotation","initialLink","hydrating","lateMfa","vanishingLink","lateChallenge","domainRotation","denied","limited","unauthorized","rotation","rotateCleanup","expired","persistentLink","normal","cleanup","occupied","reverted","changed","challenge","mfa"]){
     try{await exercise(scenario,width);}catch(error){console.error(error);failures++;}
   }
   assert.equal(failures,0);
