@@ -130,3 +130,59 @@ test("test-cart status is read-only, requires build access and never replays an 
     assert.equal(calls, 1);
   });
 });
+
+test("manager account verification has one shared observation and cannot start a cart", async () => {
+  let calls = 0, carts = 0, finished!: () => void;
+  const hold = new Promise<void>(resolve => { finished = resolve; });
+  const stamp = new Date().toISOString();
+  const notice = { notice: "code_requested" as const, open: true, observedAt: stamp, expiresAt: new Date(Date.now()+120000).toISOString() };
+  await withServer({
+    verifyEmersonAccess: async observe => { calls++; observe(notice); await hold; observe({...notice, open:false}); return "account_verified"; },
+    testEmersonCart: async () => { carts++; return "passed"; },
+    prepareSupplierCart: async c => { carts++; return cartPrepareReceipt(c,"blocked","auth_required"); },
+  }, async base => {
+    const request = (action: string, key = token, id = command.commandId, extra = {}) => fetch(base + "/api/suppliers/emerson-cart-test", {
+      method:"POST", headers:{authorization:"Bearer " + key, "content-type":"application/json"},body:JSON.stringify({action,id,...extra})});
+    const send = async (action: string, id = command.commandId) => (await request(action,token,id)).json();
+    for (const key of [read,run,"untrusted"]) assert.equal((await request("verify_access",key)).status,401);
+    for (const extra of [{code:"000000"},{link:"https://example.org"},{pay:true}])
+      assert.equal((await request("verify_access",token,command.commandId,extra)).status,400);
+    assert.equal((await send("access_status")).status,"unrecorded");
+    assert.equal(calls,0);
+    assert.equal((await send("verify_access")).status,"running");
+    assert.equal((await send("verify_access")).status,"running");
+    assert.deepEqual((await send("access_status")).observation,notice);
+    assert.equal((await send("inspect_status")).status,"unrecorded");
+    assert.equal((await send("status")).status,"unrecorded");
+    assert.equal((await send("start",command.draftId)).status,"busy");
+    assert.equal((await send("verify_access",command.draftId)).status,"busy");
+    finished();
+    const final=await send("access_status");
+    assert.equal(final.status,"account_verified");
+    assert.equal(final.observation,undefined);
+    assert.equal((await send("verify_access")).status,"account_verified");
+    assert.equal((await send("verify_access",command.draftId)).status,"busy");
+    assert.deepEqual({calls,carts},{calls:1,carts:0});
+  });
+});
+
+test("refusal stays terminal on status, never grants review or starts another login", async () => {
+  let calls=0;
+  await withServer({ verifyEmersonAccess: async observe => {
+    calls++;
+    const now=new Date().toISOString();
+    observe({notice:"access_denied", open:false, observedAt:now, expiresAt:now});
+    return "challenge_required";
+  }}, async base => {
+    const send = async (action: string) => (await fetch(base+"/api/suppliers/emerson-cart-test", {
+      method:"POST",headers:{authorization:"Bearer "+token,"content-type":"application/json"},
+      body:JSON.stringify({id:command.commandId,action})})).json();
+    assert.equal((await send("verify_access")).status,"running");
+    for (const action of ["access_status","access_status","verify_access"]) {
+      const r=await send(action);
+      assert.equal(r.status,"challenge_required");assert.equal(r.observation.notice,"access_denied");assert.equal(r.observation.open,false);
+      assert.equal(r.photo,undefined);
+    }
+    assert.equal(calls,1);
+  });
+});

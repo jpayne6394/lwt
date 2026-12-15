@@ -24,7 +24,11 @@ import { readEmersonEntry, projectEmersonEntry, observePublicEmersonLogin, proje
 type CartTestStatus = import("../suppliers/emerson-cart-adapter.ts").CartTestStatus;
 type ObserveSignIn = import("../suppliers/emerson-session-view.ts").ObserveSignIn;
 type SignInObservation = import("../suppliers/emerson-session-view.ts").SignInObservation;
-type CartAction = "start" | "status" | "inspect" | "inspect_status";
+type CartAction = "start" | "status" | "inspect" | "inspect_status" | "verify_access" | "access_status";
+function observationKey(id: string, action: CartAction) {
+  if (action === "verify_access" || action === "access_status") return "access:" + id;
+  return action === "inspect" || action === "inspect_status" ? "inspect:" + id : id;
+}
 type InspectionResult = import("../suppliers/emerson-session-view.ts").SavedEmersonSessionStatus | "auth_required" | "credentials_rejected";
 type CartPhoto = import("../suppliers/emerson-cart-adapter.ts").EmptyCartPhoto;
 type TestCartOnce = (id: string, action: CartAction) => CartTestStatus | InspectionResult | "running" | "busy" | "unrecorded";
@@ -49,6 +53,7 @@ export type ServerContext = {
     usernameConfigured: boolean; passwordConfigured: boolean; accountMatches: boolean;
     sessionAvailable: boolean; renewalPending: boolean; cooldown: boolean;
   } | null;
+  verifyEmersonAccess?: (observe: ObserveSignIn) => Promise<InspectionResult>;
   inspectEmersonAccount?: (observe: ObserveSignIn) => Promise<InspectionResult>;
   testEmersonCart?: (capture: (photo: CartPhoto) => void, observe: ObserveSignIn) => Promise<CartTestStatus>;
   readEmersonEntry?: typeof readEmersonEntry;
@@ -116,20 +121,45 @@ export function startServer(context: ServerContext, options: StartServerOptions)
   const observations = new Map<string, SignInObservation>();
   const cartTests = new Map<string, CartTestStatus | InspectionResult | "running">();
   let cleanupPending = false;
+  let nextAccountCheck = 0;
+  // A previous request cannot be replayed. Discard its positive proof on expiry or a new check.
+  let lastProof: { key: string; until: number } | undefined;
   const testCartOnce: TestCartOnce = (id, action) => {
     const inspecting = action === "inspect" || action === "inspect_status";
-    const key = inspecting ? "inspect:" + id : id;
+    const verifying = action === "verify_access" || action === "access_status";
+    const key = observationKey(id, action);
     const previous = cartTests.get(key);
+    if (previous === "account_verified" && verifying && (lastProof?.key !== key || Date.now() >= lastProof.until)) {
+      return "unrecorded";
+    }
     if (previous) return previous;
-    if (action === "status" || action === "inspect_status") return "unrecorded";
+    if (action === "status" || action === "inspect_status" || action === "access_status") return "unrecorded";
     if (preparing || cartTests.size >= 1000) return "busy";
     const observe: ObserveSignIn = value => observations.set(key, value);
-    if (inspecting) {
-      if (!context.inspectEmersonAccount) return "unavailable";
+    if (inspecting || verifying) {
+      // This action is independent of the test and never consumes a staged cart.
+      // Keep the account lock across the provider's own approval wait.
+      const check = verifying ? context.verifyEmersonAccess : context.inspectEmersonAccount;
+      if (!check) return "unavailable";
+      if (verifying) {
+        if (cleanupPending || Date.now() < nextAccountCheck) return "busy";
+        lastProof = undefined;
+        nextAccountCheck = Date.now() + 5 * 60_000;
+      }
       preparing = true;
       cartTests.set(key, "running");
-      void Promise.resolve().then(() => context.inspectEmersonAccount!(observe)).catch(() => "unavailable" as const)
-        .then(result => { cartTests.set(key, result); preparing = false; });
+      void Promise.resolve().then(() => check(observe)).catch(() => "unavailable" as const)
+        .then(result => {
+          // A past prompt must not obscure a later verified account or stay actionable on failure.
+          const prompt = observations.get(key);
+          if (result === "account_verified") {
+            observations.delete(key);
+            if (verifying) lastProof = { key, until: Date.now() + 5 * 60_000 };
+          }
+          else if (prompt?.open) observations.set(key, { ...prompt, open: false });
+          cartTests.set(key, result);
+          preparing = false;
+        });
       return "running";
     }
     if (cleanupPending) return "busy";
@@ -290,14 +320,15 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
         const value = await readJsonBody(request, 256) as {id?: unknown; action?: unknown} | null;
         if (url.search || !value || Object.keys(value).length !== 2 || typeof value.id !== "string"
           || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(value.id)
-          || (value.action !== "start" && value.action !== "status" && value.action !== "inspect" && value.action !== "inspect_status")) {
+          || (value.action !== "start" && value.action !== "status" && value.action !== "inspect" && value.action !== "inspect_status"
+            && value.action !== "verify_access" && value.action !== "access_status")) {
           sendJson(response, 400, {error:"invalid_cart_test"}); return;
         }
         if (delegatedCartTest && !validEmersonCartTestTicket(token, authorization, value.id, value.action)) {
           sendJson(response, 401, {error:"supplier_cart_prepare_unauthorized"}); return;
         }
         const status = testCartOnce(value.id, value.action);
-        const key = value.action === "inspect" || value.action === "inspect_status" ? "inspect:" + value.id : value.id;
+        const key = observationKey(value.id, value.action);
         sendJson(response, status === "running" ? 202 : 200, {id:value.id, status, observation: readObservation(key), photo: status === "passed" ? readPhoto(value.id) : undefined});
       } catch { sendJson(response, 400, {error:"invalid_cart_test"}); }
       return;

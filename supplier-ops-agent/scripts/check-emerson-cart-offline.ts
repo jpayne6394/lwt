@@ -57,10 +57,18 @@ async function exercise(scenario:string, width:number) {
       if(initialStock && first){
         if(url.pathname==="/login"){
           loginPages++;
-          if(scenario==="firstStockDenied") return html("Access denied",403);
+          if(scenario==="firstStockAccessDenied" || scenario==="firstStockDenied") return html("Access denied",403);
+          if(scenario==="firstStockApproval"){
+            return html(`<label>Email<input id="email"></label><label>Password<input id="password" type="password"></label>
+              <button onclick="console.log('fixture-sign-in');sessionStorage.proof='1';location.href='/approval'">Sign in</button>`);
+          }
           // Intercepted synthetic form. No submission request or credentials leave the tab.
           return html(`<label>Email<input id="email"></label><label>Password<input id="password" type="password"></label>
             <button onclick="console.log('fixture-sign-in');sessionStorage.proof='1';location.href='/shop'">Sign in</button>`);
+        }
+        if(url.pathname==="/approval" && scenario==="firstStockApproval"){
+          // The simulated supplier independently accepts this page. The worker cannot enter or relay a code.
+          return html(`<div role="alert">Enter verification code</div><script>setTimeout(()=>location.href='/shop',2400)</script>`);
         }
         if(url.pathname==="/shop" && !url.search){
           await context.addCookies([{url:origin+"/",name:"session",value:"initial",httpOnly:true,secure:true}]);
@@ -113,7 +121,8 @@ async function exercise(scenario:string, width:number) {
         if(parent)return html(quickControl+'<button aria-label="Account Dropdown">Account</button><div aria-busy="false">'+
           '<a aria-label="Example" data-testid="go-to-pdp" href="/products/detail/'+(quick?'brand/sample/cGFnZQ==':'pack')+'/DY0001">Example</a>'+
           '<span data-testid="aviary-dropdown-button-base">150 tablets</span><button>Add to cart</button></div>');
-        if(configured)await context.addCookies([{url:origin+"/",name:"session",value:"updated",httpOnly:true,secure:true}]);
+        if(scenario==="firstStockApproval")documentReads++;
+        if(configured || scenario==="firstStockApproval")await context.addCookies([{url:origin+"/",name:"session",value:"updated",httpOnly:true,secure:true}]);
         if(lateGrid) return html(`<button aria-label="Account Dropdown">Account</button>
           <div id="grid" hidden aria-busy="false"><a aria-label="Example" data-testid="go-to-pdp"
            href="/products/detail/pack/DY0007">Example</a><span data-testid="aviary-dropdown-button-base">300 tablets</span>
@@ -200,7 +209,7 @@ async function exercise(scenario:string, width:number) {
       addCookies: async (cookies: Parameters<typeof context.addCookies>[0]) => {
         await context.addCookies(cookies);
         const stored=await context.cookies(origin+"/shop");
-        if(!overlap || inventory) assert.deepEqual(stored.filter(c=>c.name==="session").map(c=>c.value), [(initialStock || rotate || configured)&&!inventory?"updated":"fixture"]);
+        if(!overlap || inventory) assert.deepEqual(stored.filter(c=>c.name==="session").map(c=>c.value), [scenario==="firstStockApproval" && inventory ? "initial" : (initialStock || rotate || configured)&&!inventory?"updated":"fixture"]);
         cookieReads++;
       },
       newPage:async()=>page,route:context.route.bind(context)}),
@@ -235,6 +244,43 @@ async function exercise(scenario:string, width:number) {
       return "session=renewed";
     }});
   try{
+    if(scenario==="firstStockApproval" || scenario==="firstStockAccessDenied"){
+      const notices:string[]=[];
+      const outcome=await adapter.verifyOrdersAccess(event=>notices.push(event.notice+":"+event.open));
+      console.log({scenario,width,outcome,notices,loginPages,renewals,adds,removes,shippingVisits});
+      assert.deepEqual([loginPages,pages,documentReads,legacyReads,adds,removes,shippingVisits,denied.length],[1,1,0,0,0,0,0,0]);
+      if(scenario==="firstStockApproval"){
+        assert.equal(outcome,"account_verified");
+        assert.ok(notices.includes("code_requested:true"));
+        assert.equal(notices.at(-1),"code_requested:false");
+        assert.equal(renewals,1);
+        // Only after separate stock and staff build requests. Both must reuse the same renewed account.
+        const stock=await adapter.lookupProduct(requested);
+        assert.equal(stock?.stockStatus,"in_stock");
+        assert.equal(stock?.sku,requested);
+        assert.match(stock!.title,/300 tablets/);
+        assert.equal(adds,0);
+        const cart=await adapter.prepareCart(command);
+        assert.equal(cart.status,"prepared");
+        assert.equal(cart.shippingApplied,true);
+        assert.equal(cart.shippingMatches,true);
+        assert.deepEqual(cart.items,[{supplierSku:requested,quantity:2}]);
+        assert.equal(cart.orderSubmitted,false);
+        assert.equal(cart.paymentSubmitted,false);
+        assert.deepEqual([pages,loginPages,renewals,documentReads,cookieReads,legacyReads,adds,removes,shippingVisits,denied.length],
+          [3,1,1,1,2,0,1,0,2,0]);
+        console.log({width,afterApproval:cart.status,stock:stock?.stockStatus,loginPages,renewals,adds,shippingVisits});
+      }else{
+        assert.equal(outcome,"challenge_required");
+        assert.ok(notices.includes("access_denied:false"));
+        assert.equal(renewals,0);
+        await assert.rejects(adapter.lookupProduct(requested),{kind:"verification_required"});
+        assert.equal((await adapter.prepareCart(command)).reason,"verification_required");
+        assert.equal(await adapter.testCart(),"challenge_required");
+        assert.deepEqual([pages,adds,removes,shippingVisits],[1,0,0,0]);
+      }
+      return;
+    }
     if(signed && (refused[scenario] || scenario==="firstStockDenied")){
       await assert.rejects(adapter.lookupProduct(requested),{kind:"verification_required"});
       assert.equal((await adapter.prepareCart(command)).reason,"verification_required");
@@ -316,7 +362,7 @@ async function exercise(scenario:string, width:number) {
 }
 try{
   let failures=0;
-  for(const width of [1440,390])for(const scenario of ["firstStock","firstStockTest","firstStockDenied","signedDenied","signedLimited","parentQuick","quickWrong","lateOccupied","parentOther","parentOtherAmbiguous","parentOtherWrongSize","packReverted","oldEntry","parentVariant","parentBlocked","parentDisabled","parentChanged","existingCart","deniedProduct","secondMissing","backorder","lateRotation","initialLink","hydrating","lateMfa","vanishingLink","lateChallenge","domainRotation","denied","limited","unauthorized","rotation","rotateCleanup","expired","persistentLink","normal","cleanup","occupied","reverted","changed","challenge","mfa"]){
+  for(const width of [1440,390])for(const scenario of ["firstStockApproval","firstStockAccessDenied","firstStock","firstStockTest","firstStockDenied","signedDenied","signedLimited","parentQuick","quickWrong","lateOccupied","parentOther","parentOtherAmbiguous","parentOtherWrongSize","packReverted","oldEntry","parentVariant","parentBlocked","parentDisabled","parentChanged","existingCart","deniedProduct","secondMissing","backorder","lateRotation","initialLink","hydrating","lateMfa","vanishingLink","lateChallenge","domainRotation","denied","limited","unauthorized","rotation","rotateCleanup","expired","persistentLink","normal","cleanup","occupied","reverted","changed","challenge","mfa"]){
     try{await exercise(scenario,width);}catch(error){console.error(error);failures++;}
   }
   assert.equal(failures,0);

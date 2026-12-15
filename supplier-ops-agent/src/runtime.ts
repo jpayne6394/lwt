@@ -149,6 +149,10 @@ export async function createRuntime() {
       return adapter instanceof EmersonCatalogSupplierAdapter && config.supplierReadToken
         ? adapter.configurationStatus(expected, config.supplierReadToken) : null;
     },
+    verifyEmersonAccess: async observe => {
+      const adapter = adapters.find(candidate => candidate.supplier.id === "emerson-ecologics");
+      return adapter instanceof EmersonCatalogSupplierAdapter ? adapter.verifyOrdersAccess(observe) : "unavailable";
+    },
     inspectEmersonAccount: async observe => {
       const adapter = adapters.find(candidate => candidate.supplier.id === "emerson-ecologics");
       return adapter?.inspectSavedSession ? adapter.inspectSavedSession(observe) : "unavailable";

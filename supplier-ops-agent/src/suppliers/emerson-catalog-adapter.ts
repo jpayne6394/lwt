@@ -219,6 +219,17 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     }
   }
 
+  /** Staff-initiated account proof on the shared orders adapter. No product, Add or shipping input. */
+  async verifyOrdersAccess(observe: ObserveSignIn) {
+    if (!this.#signedInCatalog || !this.#canAuthenticate()) return "auth_required" as const;
+    const result = await this.verifyAuthentication(observe);
+    if (result.status === "connected" && this.#session.available) return "account_verified" as const;
+    if (result.status === "verification_required") return "challenge_required" as const;
+    if (result.status === "two_factor_required") return "mfa_required" as const;
+    if (result.authIssue === "credentials_rejected") return "credentials_rejected" as const;
+    return "unavailable" as const;
+  }
+
   async verifyAuthentication(observe?: ObserveSignIn): Promise<SupplierConnectionCheck> {
     const progress = emersonAuthProgress("authentication");
     progress("start");
