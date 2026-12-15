@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { AlertService } from "../src/alerts/alert-service.ts";
@@ -136,6 +137,53 @@ test("protected auth diagnostics expose only the closed reason enum and never ar
       assert.doesNotMatch(JSON.stringify(data), /private|https:/);
       assert.equal(data.message, undefined);
       assert.equal(data.accountId, undefined);
+    });
+  }
+});
+
+function signedComparison(token: string, expected: string, time = Math.floor(Date.now() / 1000)) {
+  return "Configuration " + time + "." + createHmac("sha256", token).update("emerson-config-check:v1:" + time + ":" + expected).digest("hex");
+}
+
+test("the worker can check configuration without probing or renewing any session", async () => {
+  let supplierCalls = 0, reads = 0;
+  const reject = async (): Promise<never> => { supplierCalls++; throw Error("private-browser"); };
+  const adapter = new EmersonCatalogSupplierAdapter(supplier, { username: "  TEST@example.test ", password: "private-password",
+    cookieHeader: "id=private-cookie", renderCatalogImpl: reject, authenticateSessionImpl: reject, fetchImpl: reject, launchCartBrowserImpl: reject });
+  const expected = createHmac("sha256", readToken).update("emerson-configuration:v1:test@example.test").digest("hex");
+  assert.equal(adapter.configurationStatus("0".repeat(64),readToken).accountMatches, false);
+  assert.equal(new EmersonCatalogSupplierAdapter(supplier).configurationStatus(expected,readToken).accountMatches, false);
+  await withServer({ checkSupplierAuthentication: reject, testEmersonCart: reject, inspectEmersonAccount: reject,
+    emersonConfiguration: tag => { reads++; return { ...adapter.configurationStatus(tag,readToken), privateExtra: "private-info" }; }
+  }, async url => {
+    const invoke = (token: string, body: unknown, auth = signedComparison(token, expected)) => fetch(url + "/api/suppliers/emerson-configuration", {method:"POST",
+      headers: { authorization: auth, "content-type": "application/json" }, body: JSON.stringify(body) });
+    assert.equal((await invoke(runToken, {expected})).status, 401);
+    assert.equal((await invoke(readToken, {expected, login:true})).status, 400);
+    assert.equal((await invoke(readToken, {expected:"test@example.test"})).status, 400);
+    assert.equal((await invoke(readToken, {expected}, "Bearer " + readToken)).status, 401);
+    assert.equal((await invoke(readToken, {expected}, signedComparison(readToken, expected, 1))).status, 401);
+    assert.equal((await invoke(readToken, {expected:"e".repeat(64)})).status, 401);
+    assert.equal(reads,0);
+    const result = await invoke(readToken, {expected});
+    assert.equal(result.status, 200);
+    assert.equal(result.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await result.json(), {ok:true, usernameConfigured:true, passwordConfigured:true, accountMatches:true,
+      sessionAvailable:true, renewalPending:false, cooldown:false, supplierContacted:false});
+    assert.equal((await invoke(readToken, {expected})).status, 429);
+    assert.equal(reads,1);
+    assert.equal(supplierCalls,0);
+  });
+});
+
+test("configuration checks refuse shared authority and missing adapters", async () => {
+  for (const [config, status] of [[{supplierRunToken:readToken},401], [{supplierCartPrepareToken:readToken},401], [{},503]] as const) {
+    await withServer(config, async url => {
+      const res = await fetch(url + "/api/suppliers/emerson-configuration", {method:"POST",
+        headers: { authorization: signedComparison(readToken, "f".repeat(64)), "content-type": "application/json" },
+        body: JSON.stringify({expected:"f".repeat(64)}) });
+      assert.equal(res.status,status);
+      assert.deepEqual(await res.json(), {ok:false});
     });
   }
 });

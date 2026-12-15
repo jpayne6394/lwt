@@ -1,3 +1,4 @@
+import { EmersonCatalogSupplierAdapter } from "./suppliers/emerson-catalog-adapter.ts";
 import { readFile } from "node:fs/promises";
 
 import { AlertService } from "./alerts/alert-service.ts";
@@ -142,6 +143,11 @@ export async function createRuntime() {
     testEmersonCart: async (capture, observe) => {
       const adapter = adapters.find(candidate => candidate.supplier.id === "emerson-ecologics");
       return adapter?.testCart ? adapter.testCart(capture, observe) : "unavailable";
+    },
+    emersonConfiguration: expected => {
+      const adapter = adapters.find(candidate => candidate.supplier.id === "emerson-ecologics");
+      return adapter instanceof EmersonCatalogSupplierAdapter && config.supplierReadToken
+        ? adapter.configurationStatus(expected, config.supplierReadToken) : null;
     },
     inspectEmersonAccount: async observe => {
       const adapter = adapters.find(candidate => candidate.supplier.id === "emerson-ecologics");

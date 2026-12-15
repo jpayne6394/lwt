@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { normalizeSupplierRecord } from "./normalization.ts";
 import { launchEmersonBrowserRuntime as launchSupplierBrowser } from "./browser-launcher.ts";
 import type {
@@ -97,6 +98,19 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
       const { prepareEmersonCart } = await import("./emerson-cart-adapter.ts");
       return prepareEmersonCart(command, cookie, { verifiedPage, launchBrowser: this.#launchCartBrowser, session: this.#cartSession() });
     });
+  }
+
+  // Compare the loaded account to an authenticated operator's expectation in
+  // memory. Never reveal the account, its tag, a session or a password. This
+  // is configuration evidence only. The seed may predate a login change.
+  configurationStatus(expected: string, key: string) {
+    const tag = createHmac("sha256", key).update("emerson-configuration:v1:" + (this.#username ?? "").toLowerCase()).digest();
+    return {
+      usernameConfigured: Boolean(this.#username), passwordConfigured: Boolean(this.#password),
+      accountMatches: Boolean(this.#username) && /^[0-9a-f]{64}$/.test(expected) && timingSafeEqual(tag, Buffer.from(expected, "hex")),
+      sessionAvailable: this.#session.available, renewalPending: Boolean(this.#refreshPending),
+      cooldown: Boolean(this.#renewalFailure && this.#renewalFailure.retryAt > this.#now()),
+    };
   }
 
   // The original inventory integration chose the storefront. Use that single

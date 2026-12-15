@@ -1,5 +1,5 @@
 import { redeemProductReview } from "../shopify/reviewed-product-draft.ts";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { validEmersonCartTestTicket } from "./emerson-cart-ticket.ts";
 import { createEmersonPreparationHandoff } from "./emerson-preparation-handoff.ts";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -45,6 +45,10 @@ export type ServerContext = {
   supplierRunToken?: string;
   supplierReadToken?: string;
   supplierCartPrepareToken?: string;
+  emersonConfiguration?: (expected: string) => {
+    usernameConfigured: boolean; passwordConfigured: boolean; accountMatches: boolean;
+    sessionAvailable: boolean; renewalPending: boolean; cooldown: boolean;
+  } | null;
   inspectEmersonAccount?: (observe: ObserveSignIn) => Promise<InspectionResult>;
   testEmersonCart?: (capture: (photo: CartPhoto) => void, observe: ObserveSignIn) => Promise<CartTestStatus>;
   observePublicEmersonLogin?: () => Promise<EmersonPublicLoginObservation>;
@@ -63,6 +67,8 @@ export type StartServerOptions = {
   port: number;
   host?: string;
 };
+
+const lastConfigurationCheck = new WeakMap<ServerContext, number>();
 
 export function startServer(context: ServerContext, options: StartServerOptions) {
   const cartHandoff = createEmersonPreparationHandoff();
@@ -357,6 +363,42 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
     } catch {
       sendJson(response, 502, { error: "connection_check_failed" });
     }
+    return;
+  }
+
+  // Deliberately separate from auth-check, which can renew a session. This
+  // diagnostic never accepts plaintext identities or starts a supplier job.
+  if (request.method === "POST" && url.pathname === "/api/suppliers/emerson-configuration") {
+    response.setHeader("Cache-Control", "no-store");
+    const token = context.supplierReadToken;
+    const signed = /^Configuration (\d{10})\.([a-f0-9]{64})$/.exec(request.headers.authorization ?? "");
+    if (!signed || Math.abs(Date.now() / 1000 - Number(signed[1])) > 60 ||
+        !token || token.length < 32 || token === context.supplierRunToken || token === context.supplierCartPrepareToken) {
+      sendJson(response, 401, { ok: false }); return;
+    }
+    if (url.search || !/^application\/json(?:;.*)?$/i.test(String(request.headers["content-type"] ?? "").trim())) {
+      sendJson(response, 400, { ok: false }); return;
+    }
+    try {
+      const args = await readJsonBody(request, 128) as { expected?: string };
+      if (!args || typeof args.expected !== "string" || !/^[a-f0-9]{64}$/.test(args.expected) || Object.keys(args).length !== 1) {
+        sendJson(response, 400, { ok: false }); return;
+      }
+      // Bind the request to this one purpose and account tag. The database
+      // dispatcher never places its reusable bearer in the HTTP queue.
+      const signature = createHmac("sha256", token).update("emerson-config-check:v1:" + signed[1] + ":" + args.expected).digest("hex");
+      if (!safeSecretMatch(signed[2], signature)) { sendJson(response, 401, { ok: false }); return; }
+      if (Date.now() - (lastConfigurationCheck.get(context) ?? -Infinity) < 60_000) {
+        sendJson(response, 429, { ok: false }); return;
+      }
+      lastConfigurationCheck.set(context, Date.now());
+      const flags = context.emersonConfiguration?.(args.expected);
+      if (!flags) { sendJson(response, 503, { ok: false }); return; }
+      sendJson(response, 200, { ok: true, usernameConfigured: flags.usernameConfigured === true,
+        passwordConfigured: flags.passwordConfigured === true, accountMatches: flags.accountMatches === true,
+        sessionAvailable: flags.sessionAvailable === true, renewalPending: flags.renewalPending === true,
+        cooldown: flags.cooldown === true, supplierContacted: false });
+    } catch { sendJson(response, 400, { ok: false }); }
     return;
   }
 
