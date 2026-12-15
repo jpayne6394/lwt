@@ -19,7 +19,7 @@ import type { SupplierAuthConfiguration } from "../suppliers/auth-diagnostics.ts
 import { renderAdminPage } from "./admin-ui.ts";
 import { parseSupplierCartPrepareCommand, cartPrepareReceipt, safeCartPrepareReceipt,
   type SupplierCartPrepareCommand, type SupplierCartPrepareReceipt } from "../suppliers/cart-preparation.ts";
-import { observePublicEmersonLogin, projectPublicLoginObservation, type EmersonPublicLoginObservation } from "../suppliers/emerson-public-login-observer.ts";
+import { readEmersonEntry, projectEmersonEntry, observePublicEmersonLogin, projectPublicLoginObservation, type EmersonPublicLoginObservation } from "../suppliers/emerson-public-login-observer.ts";
 
 type CartTestStatus = import("../suppliers/emerson-cart-adapter.ts").CartTestStatus;
 type ObserveSignIn = import("../suppliers/emerson-session-view.ts").ObserveSignIn;
@@ -51,6 +51,7 @@ export type ServerContext = {
   } | null;
   inspectEmersonAccount?: (observe: ObserveSignIn) => Promise<InspectionResult>;
   testEmersonCart?: (capture: (photo: CartPhoto) => void, observe: ObserveSignIn) => Promise<CartTestStatus>;
+  readEmersonEntry?: typeof readEmersonEntry;
   observePublicEmersonLogin?: () => Promise<EmersonPublicLoginObservation>;
   prepareSupplierCart?: (command: SupplierCartPrepareCommand) => Promise<SupplierCartPrepareReceipt | null>;
   sourceRevision?: string;
@@ -68,6 +69,7 @@ export type StartServerOptions = {
   host?: string;
 };
 
+const lastEntryCheck = new WeakMap<ServerContext, number>();
 const lastConfigurationCheck = new WeakMap<ServerContext, number>();
 
 export function startServer(context: ServerContext, options: StartServerOptions) {
@@ -363,6 +365,40 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
     } catch {
       sendJson(response, 502, { error: "connection_check_failed" });
     }
+    return;
+  }
+
+  // Different from the configuration-only comparison. A one-use, signed read can
+  // check the published document, never the richer observer or the actual sign-in.
+  if (request.method === "POST" && url.pathname === "/api/suppliers/emerson-entry") {
+    response.setHeader("Cache-Control","no-store");
+    const token=context.supplierReadToken;
+    const signed=/^Entry (\d{10})\.([a-f0-9]{64})$/.exec(request.headers.authorization ?? "");
+    if (!signed || Math.abs(Date.now()/1000-Number(signed[1]))>60 || !token || token.length<32 ||
+        token===context.supplierCartPrepareToken || token===context.supplierRunToken) {
+      sendJson(response,401,{ok:false});return;
+    }
+    if (url.search || !/^application\/json(?:;.*)?$/i.test(String(request.headers["content-type"] ?? "").trim())) {
+      sendJson(response,400,{ok:false});return;
+    }
+    try {
+      const body=await readJsonBody(request,128) as {expected?:string};
+      if (typeof body?.expected!=="string" || !/^[a-f0-9]{64}$/.test(body.expected) || Object.keys(body).length!==1) {
+        sendJson(response,400,{ok:false});return;
+      }
+      const signature=createHmac("sha256",token).update("emerson-entry:v1:"+signed[1]+":"+body.expected).digest("hex");
+      if (!safeSecretMatch(signed[2],signature)) { sendJson(response,401,{ok:false});return; }
+      const flags=context.emersonConfiguration?.(body.expected);
+      if (!flags?.accountMatches || !flags.passwordConfigured || flags.renewalPending || flags.sessionAvailable || flags.cooldown) {
+        sendJson(response,409,{ok:false});return;
+      }
+      if (Date.now()-(lastEntryCheck.get(context) ?? -Infinity)<3_600_000) {
+        sendJson(response,429,{ok:false});return;
+      }
+      lastEntryCheck.set(context,Date.now());
+      const result=projectEmersonEntry(await (context.readEmersonEntry ?? readEmersonEntry)());
+      sendJson(response,200,{ok:true,document:result,credentialsUsed:false,accountAccessed:false});
+    } catch { sendJson(response,400,{ok:false}); }
     return;
   }
 

@@ -18,9 +18,9 @@ const fixture: EmersonPublicLoginObservation = { protocolVersion: "emerson_publi
 
 function browserHarness(options: { redirected?: string; screenshotFailure?: boolean; screenshotError?: Error; screenshotPending?: () => void; oversize?: boolean; axFailure?: boolean; axNodes?: unknown[] } = {}) {
   const events: string[] = [];
-  const page = { goto: async (url: string, settings: unknown) => { assert.equal(url, "https://www.emersonecologics.com/login");
+  const page = { goto: async (url: string, settings: unknown) => { assert.equal(url, "https://emersonecologics.com/login");
       assert.deepEqual(settings, { waitUntil: "domcontentloaded", timeout: 20_000 }); events.push("public-login"); },
-    url: () => options.redirected ?? "https://www.emersonecologics.com/login",
+    url: () => options.redirected ?? "https://emersonecologics.com/login",
     getByRole: (role: string, settings: { name: RegExp }) => { assert.equal(role, "button"); assert(settings.name.test("Sign in"));
       return { waitFor: async () => { events.push("observe-visible-form"); } }; },
     waitForTimeout: async (ms: number) => { assert.equal(ms, 45_000); events.push("observe-late-public-ui"); },
@@ -60,7 +60,7 @@ test("fixed public observation uses only browser-protocol screenshot in a fresh 
   assert.deepEqual(harness.events, ["fresh-anonymous-context", "read-only-guard", "public-login", "observe-visible-form", "observe-late-public-ui", "cdp-session", "protocol-screenshot", "protocol-accessibility", "detached", "closed"]);
 });
 test("public observation permits anonymous bootstrap reads and ordinary public POSTs, never account/auth/purchasing writes", async () => {
-  assert.equal(emersonPublicLoginRequestAllowed("https://www.emersonecologics.com/login", "GET", true), true);
+  assert.equal(emersonPublicLoginRequestAllowed("https://emersonecologics.com/login", "GET", true), true);
   assert.equal(emersonPublicLoginRequestAllowed("https://cdn.example.test/public.css", "GET", false), true);
   for (const [path, method] of [["/api/analytics/events", "POST"], ["/recaptcha/api2/reload", "POST"],
     ["/api/auth/session", "GET"], ["/api/session", "GET"]]) {
@@ -73,9 +73,9 @@ test("public observation permits anonymous bootstrap reads and ordinary public P
     "/api/sign-in", "/api/sign_in", "/api/log-in", "/api/sign-up"]) {
     for (const method of ["POST", "PUT", "DELETE"]) assert.equal(emersonPublicLoginRequestAllowed(`https://www.emersonecologics.com${path}`, method, false), false);
   }
-  assert.equal(emersonPublicLoginRequestAllowed("https://www.emersonecologics.com/login", "HEAD", true), false);
+  assert.equal(emersonPublicLoginRequestAllowed("https://emersonecologics.com/login", "HEAD", true), false);
   for (const [url, method, main] of [["https://evil.test/login", "GET", true], ["https://www.emersonecologics.com/account", "GET", true],
-    ["https://www.emersonecologics.com/login", "POST", false], ["https://www.emersonecologics.com/checkout", "GET", false],
+    ["https://emersonecologics.com/login", "POST", false], ["https://www.emersonecologics.com/checkout", "GET", false],
     ["http://www.emersonecologics.com/login", "GET", true]] as const) assert.equal(emersonPublicLoginRequestAllowed(url, method, main), false);
   for (const options of [{ redirected: "https://www.emersonecologics.com/account" }, { screenshotFailure: true, axFailure: true }, { oversize: true, axFailure: true }]) {
     const harness = browserHarness(options), result = await observePublicEmersonLogin({ launchBrowser: harness.launch });

@@ -201,3 +201,31 @@ test("an authenticated lookup distinguishes a refused login document from creden
     });
   }
 });
+
+test("signed public document checks refuse replay, shared authority, sessions, changed accounts and arbitrary inputs",async()=>{
+  const expected="b".repeat(64), stamp=Math.floor(Date.now()/1000);
+  const signature = (key:string) => "Entry "+stamp+"."+createHmac("sha256",key).update("emerson-entry:v1:"+stamp+":"+expected).digest("hex");
+  let visited=0, contacted=0;
+  const noLogin=async():Promise<never>=>{contacted++;throw Error("forbidden")};
+  const flags={usernameConfigured:true,passwordConfigured:true,accountMatches:true,sessionAvailable:false,renewalPending:false,cooldown:false};
+  await withServer({emersonConfiguration:()=>flags, checkSupplierAuthentication:noLogin,inspectEmersonAccount:noLogin,
+    observePublicEmersonLogin:noLogin,prepareSupplierCart:noLogin,testEmersonCart:noLogin,
+    readEmersonEntry: async()=>{visited++;return {status:403,kind:"access_denied",responder:"unspecified",redirected:false,privateText:"secret"}}},
+    async url=>{
+      const run=(auth=signature(readToken), body:unknown={expected})=>fetch(url+"/api/suppliers/emerson-entry",{method:"POST",
+        headers:{authorization:auth,"content-type":"application/json"},body:JSON.stringify(body)});
+      for(const key of [signature(runToken),signedComparison(readToken,expected),"Bearer "+readToken]) assert.equal((await run(key)).status,401);
+      assert.equal((await run(undefined,{expected,url:"https://unrelated.invalid"})).status,400);
+      assert.equal((await run(undefined,{expected:"c".repeat(64)})).status,401);
+      for(const k of ["cooldown","sessionAvailable","renewalPending","accountMatches","passwordConfigured"] as const){
+        flags[k]=!flags[k]; assert.equal((await run()).status,409);flags[k]=!flags[k];
+      }
+      assert.equal(visited,0);
+      const response=await run();
+      assert.equal(response.status,200);
+      assert.deepEqual(await response.json(),{ok:true,document:{status:403,kind:"access_denied",responder:"unspecified",redirected:false},
+        credentialsUsed:false,accountAccessed:false});
+      assert.equal((await run()).status,429);
+      assert.deepEqual([visited,contacted],[1,0]);
+    });
+});

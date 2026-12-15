@@ -1,3 +1,4 @@
+import { EMERSON_SIGN_IN } from "./emerson-public-login-observer.ts";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { normalizeSupplierRecord } from "./normalization.ts";
 import { launchEmersonBrowserRuntime as launchSupplierBrowser } from "./browser-launcher.ts";
@@ -587,7 +588,7 @@ async function authenticateEmersonPage(input: EmersonLoginInput,
       phase = "supplier_page_unavailable";
       progress("page_navigation");
       // Emerson publishes the apex host as its account sign-in origin.
-      const response = await accountPage.goto("https://emersonecologics.com/login", { waitUntil: "domcontentloaded", timeout: 60_000 });
+      const response = await accountPage.goto(EMERSON_SIGN_IN, { waitUntil: "domcontentloaded", timeout: 60_000 });
       if (response) {
         const status = response.status();
         console.info("[supplier-sign-in] Login document status", status);

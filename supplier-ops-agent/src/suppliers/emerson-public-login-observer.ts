@@ -1,7 +1,7 @@
 import type { Browser, CDPSession } from "playwright";
-import { launchSupplierBrowser } from "./browser-launcher.ts";
+import { launchEmersonBrowserRuntime } from "./browser-launcher.ts";
 
-const LOGIN = "https://www.emersonecologics.com/login";
+export const EMERSON_SIGN_IN = "https://emersonecologics.com/login";
 const PROTOCOL = "emerson_public_login_observation_v1" as const;
 const WIDTH = 960, HEIGHT = 720;
 export const PUBLIC_LOGIN_IMAGE_LIMIT = 400 * 1024; // Encoded bytes, not just decoded PNG size.
@@ -61,7 +61,7 @@ export function emersonPublicLoginRequestAllowed(value: string, method: string, 
 /** Fixed anonymous public-page observation. Never loads stored credentials, sessions, or user browser state. */
 export async function observePublicEmersonLogin(options: { launchBrowser?: () => Promise<Browser> } = {}): Promise<EmersonPublicLoginObservation> {
   let browser: Browser;
-  try { browser = await (options.launchBrowser ?? launchSupplierBrowser)(); }
+  try { browser = await (options.launchBrowser ?? launchEmersonBrowserRuntime)(); }
   catch { return unavailable("browser_unavailable"); }
   let reason: Reason = "navigation_unavailable", unexpectedNavigation = false;
   let session: CDPSession | undefined, screenshotErrorCategory: ScreenshotErrorCategory | undefined;
@@ -80,7 +80,7 @@ export async function observePublicEmersonLogin(options: { launchBrowser?: () =>
       return route.continue();
     });
     const page = await context.newPage();
-    await page.goto(LOGIN, { waitUntil: "domcontentloaded", timeout: 20_000 });
+    await page.goto(EMERSON_SIGN_IN, { waitUntil: "domcontentloaded", timeout: 20_000 });
     if (!emersonPublicLoginRequestAllowed(page.url(), "GET", true) || unexpectedNavigation) return unavailable("unexpected_navigation");
     reason = "observation_timeout";
     await page.getByRole("button", { name: /^Sign\s*in$/i }).waitFor({ state: "visible", timeout: 10_000 }).catch(() => undefined);
@@ -130,4 +130,72 @@ export function projectPublicLoginObservation(value: EmersonPublicLoginObservati
   return { ...base, status: "observed", pageKind: "login", ...(screenshot ? { screenshot } : {}),
     ...(accessibility?.length ? { accessibility: accessibility.map(({ role, name }) => ({ role, name })) } : {}),
     blockedWriteRequestCount: r.blockedWriteRequestCount, blockedSensitiveRequestCount: r.blockedSensitiveRequestCount };
+}
+
+const DOCUMENT_KINDS = ["sign_in_form","verification_page","access_denied","network_refused","region_refused",
+  "rate_limited","service_unavailable","unrecognized","unexpected_location","no_document"] as const;
+const RESPONDERS = ["cloudfront","cloudflare","akamai","render","unspecified"] as const;
+export type EmersonEntry = { status: number; kind: typeof DOCUMENT_KINDS[number];
+  responder: typeof RESPONDERS[number]; redirected: boolean };
+const emptyEntry = (kind: EmersonEntry["kind"]): EmersonEntry =>
+  ({ status: 0, kind, responder: "unspecified", redirected: false });
+
+/** Never expose HTML, titles, header values, addresses, cookies or request identifiers. */
+export function projectEmersonEntry(entry: EmersonEntry): EmersonEntry {
+  if (!entry || !DOCUMENT_KINDS.includes(entry.kind) || !RESPONDERS.includes(entry.responder)
+    || !Number.isInteger(entry.status) || (entry.status !== 0 && (entry.status < 100 || entry.status > 599))
+    || (entry.kind === "sign_in_form" && entry.status !== 200) || typeof entry.redirected !== "boolean")
+    return emptyEntry("no_document");
+  return { status:entry.status, kind:entry.kind, responder:entry.responder, redirected:entry.redirected };
+}
+
+/** One public sign-in document, on the actual worker browser. No account context, retry, or form action. */
+export async function readEmersonEntry(launch = launchEmersonBrowserRuntime): Promise<EmersonEntry> {
+  let browser: Browser | undefined;
+  try {
+    browser = await launch();
+    const context = await browser.newContext({ serviceWorkers:"block", acceptDownloads:false });
+    // No POSTs, subframe documents, new tabs, account visits or second navigation.
+    let started = false;
+    const page = await context.newPage();
+    await context.route("**/*", route => {
+      const req=route.request();
+      if (req.method() !== "GET") return route.abort();
+      if (req.isNavigationRequest()) {
+        if (started || req.frame() !== page.mainFrame() || req.url() !== EMERSON_SIGN_IN) return route.abort();
+        started=true;
+      } else if (!["stylesheet","script","font","image"].includes(req.resourceType()) ||
+                 !emersonPublicLoginRequestAllowed(req.url(),"GET",false)) return route.abort();
+      return route.continue();
+    });
+    const response=await page.goto(EMERSON_SIGN_IN,{waitUntil:"domcontentloaded",timeout:25_000});
+    if (!response) return emptyEntry("no_document");
+    if (!emersonPublicLoginRequestAllowed(response.url(),"GET",true) ||
+        !emersonPublicLoginRequestAllowed(page.url(),"GET",true)) return emptyEntry("unexpected_location");
+    const status=response.status();
+    const redirected=!!response.request().redirectedFrom();
+    const server=(await response.headerValue("server") ?? "").toLowerCase();
+    const responder: EmersonEntry["responder"] = server.includes("cloudfront") || await response.headerValue("x-amz-cf-id") ? "cloudfront" :
+      server.includes("cloudflare") || await response.headerValue("cf-ray") ? "cloudflare" :
+      server.includes("akamaighost") ? "akamai" : server === "render" ? "render" : "unspecified";
+    // Use only explicit public statements. A server name does not establish why a request failed.
+    const blocked = await response.headerValue("cf-mitigated") === "challenge";
+    const body=(await page.locator("body").innerText({timeout:2000}).catch(()=>"")).slice(0,5000);
+    let kind: EmersonEntry["kind"] = "unrecognized";
+    if (status===429 || /too many requests|rate limit exceeded/i.test(body)) kind="rate_limited";
+    else if (blocked || /verify (?:that )?you(?: are|'re) human|checking your browser|performing security verification|security verification required|enable javascript and cookies to continue/i.test(body)) kind="verification_page";
+    else if (status===403 && /(?:blocked|restricted|unavailable|not available|not allowed).{0,90}(?:country|region|geographic)/i.test(body)) kind="region_refused";
+    else if (status===403 && /(?:IP address|your network).{0,60}(?:blocked|banned|denied|not allowed)/i.test(body)) kind="network_refused";
+    else if (status===403 || status===401 || /access denied|you have been blocked/i.test(body)) kind="access_denied";
+    else if (status>=500) kind="service_unavailable";
+    else if (status===200) {
+      const button=page.getByRole("button",{name:/^Sign\s*in$/i});
+      await button.waitFor({state:"visible",timeout:6500}).catch(()=>undefined);
+      if (await button.isVisible() && await page.locator('input[type="password"]').isVisible()
+          && await page.locator('input[type="email"], input#email').isVisible()
+          && emersonPublicLoginRequestAllowed(page.url(),"GET",true)) kind="sign_in_form";
+    }
+    return projectEmersonEntry({ status,kind,responder,redirected });
+  } catch { return emptyEntry("no_document"); }
+  finally { if (browser) await browser.close().catch(()=>undefined); }
 }
