@@ -115,7 +115,14 @@ export async function createRuntime() {
       ...("authIssue" in result && isSupplierAuthIssue(result.authIssue) ? { authIssue: result.authIssue } : {}) };
   };
 
+  // Provision the private SQL table before enabling persistence. Fail closed
+  // for a missing database instead of silently forgetting interrupted adds.
+  const persistCarts = process.env.EMERSON_CART_JOURNAL;
+  if (persistCarts && (persistCarts !== "postgres" || !(repository instanceof PostgresRepository))) {
+    throw new Error("Emerson cart journal requires the worker PostgreSQL database");
+  }
   const serverContext: ServerContext = {
+    ...(persistCarts && repository instanceof PostgresRepository ? { emersonJournal: repository.emersonCartJournal() } : {}),
     repository,
     suppliers,
     alerts,

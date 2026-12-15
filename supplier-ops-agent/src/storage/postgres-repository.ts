@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createEmersonCartJournal } from "./emerson-cart-journal.ts";
 
 import type {
   AppliedChangeRecord,
@@ -53,6 +54,8 @@ export class PostgresRepository implements SupplierOpsRepository {
     const pool = new pg.Pool({ connectionString: databaseUrl });
     return new PostgresRepository(pool);
   }
+
+  emersonCartJournal() { return createEmersonCartJournal(this.#pool); }
 
   async createSyncRun(input: CreateSyncRunInput): Promise<SyncRun> {
     const id = `run_${Date.now()}`;

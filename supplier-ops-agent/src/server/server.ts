@@ -27,10 +27,11 @@ type SignInObservation = import("../suppliers/emerson-session-view.ts").SignInOb
 type CartAction = "start" | "status" | "inspect" | "inspect_status";
 type InspectionResult = import("../suppliers/emerson-session-view.ts").SavedEmersonSessionStatus | "auth_required" | "credentials_rejected";
 type CartPhoto = import("../suppliers/emerson-cart-adapter.ts").EmptyCartPhoto;
-type TestCartOnce = (id: string, action: CartAction) => CartTestStatus | InspectionResult | "running" | "busy" | "unrecorded";
+type TestCartOnce = (id: string, action: CartAction) => Promise<CartTestStatus | InspectionResult | "running" | "busy" | "unrecorded">;
 
 export type ServerContext = {
   repository: SupplierOpsRepository;
+  emersonJournal?: import("../storage/emerson-cart-journal.ts").EmersonCartJournal;
   suppliers: SupplierConfig[];
   alerts: AlertService;
   runNow: (dryRun: boolean) => Promise<void>;
@@ -90,8 +91,12 @@ export function startServer(context: ServerContext, options: StartServerOptions)
     const pending = (async () => {
       let receipt: SupplierCartPrepareReceipt;
       try {
-        const result = await context.prepareSupplierCart?.(command);
-        receipt = result ? safeCartPrepareReceipt(result, command) : cartPrepareReceipt(command, "blocked", "unsupported_supplier");
+        const run = async () => {
+          const result = await context.prepareSupplierCart?.(command);
+          return result ? safeCartPrepareReceipt(result, command) : cartPrepareReceipt(command, "blocked", "unsupported_supplier");
+        };
+        receipt = context.emersonJournal && command.supplierKey === "emerson-ecologics"
+          ? await context.emersonJournal.prepare(command, requestHash, run) : await run();
       } catch { receipt = cartPrepareReceipt(command, "unknown", "outcome_unknown"); }
       finally { preparing = false; }
       return { fingerprint: requestHash, receipt };
@@ -108,11 +113,14 @@ export function startServer(context: ServerContext, options: StartServerOptions)
   const observations = new Map<string, SignInObservation>();
   const cartTests = new Map<string, CartTestStatus | InspectionResult | "running">();
   let cleanupPending = false;
-  const testCartOnce: TestCartOnce = (id, action) => {
+  const testCartOnce: TestCartOnce = async (id, action) => {
     const inspecting = action === "inspect" || action === "inspect_status";
     const key = inspecting ? "inspect:" + id : id;
     const previous = cartTests.get(key);
     if (previous) return previous;
+    if (action === "status" && context.emersonJournal) {
+      return context.emersonJournal.readTest(id).catch(() => "unavailable" as const);
+    }
     if (action === "status" || action === "inspect_status") return "unrecorded";
     if (preparing || cartTests.size >= 1000) return "busy";
     const observe: ObserveSignIn = value => observations.set(key, value);
@@ -127,10 +135,19 @@ export function startServer(context: ServerContext, options: StartServerOptions)
     if (cleanupPending) return "busy";
     if (!context.testEmersonCart) return "unavailable";
     preparing = true;
+    if (context.emersonJournal) {
+      const claim = await context.emersonJournal.claimTest(id).catch(() => "unavailable" as const);
+      if (claim !== "claimed") {
+        preparing = false;
+        return claim;
+      }
+    }
     cartTests.set(id, "running");
     let photo: CartPhoto | undefined;
     void Promise.resolve().then(() => context.testEmersonCart!(value => { photo = value; }, observe)).catch(() => "cleanup_unverified" as const)
-      .then(result => {
+      .then(async result => {
+        try { await context.emersonJournal?.finishTest(id, result); }
+        catch { result = "cleanup_unverified"; }
         if (result === "passed" && photo) latestPhoto = { id, photo, expires: Date.now() + 30 * 60_000 };
         cartTests.set(id, result);
         cleanupPending = result === "cleanup_unverified";
@@ -288,7 +305,7 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
         if (delegatedCartTest && !validEmersonCartTestTicket(token, authorization, value.id, value.action)) {
           sendJson(response, 401, {error:"supplier_cart_prepare_unauthorized"}); return;
         }
-        const status = testCartOnce(value.id, value.action);
+        const status = await testCartOnce(value.id, value.action);
         const key = value.action === "inspect" || value.action === "inspect_status" ? "inspect:" + value.id : value.id;
         sendJson(response, status === "running" ? 202 : 200, {id:value.id, status, observation: readObservation(key), photo: status === "passed" ? readPhoto(value.id) : undefined});
       } catch { sendJson(response, 400, {error:"invalid_cart_test"}); }
