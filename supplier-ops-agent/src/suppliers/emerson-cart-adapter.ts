@@ -306,8 +306,13 @@ async function addExactEmersonItem(page: Page, item: SupplierCartPrepareCommand[
   await add.click({ timeout: 10_000, noWaitAfter: true });
   await page.getByRole("button", { name: new RegExp(`^Cart\\s*\\(${expectedTotal}\\)$`) })
     .waitFor({ state: "visible", timeout: 20_000 });
-  await page.getByRole("link", { name: "View cart", exact: true }).waitFor({ state: "visible", timeout: 5_000 });
-  if (!(await add.isEnabled().catch(() => false))) throw new CartStop("cart_not_verified");
+  // Emerson replaces the selected pack's Add button with View cart. A second
+  // such link can appear elsewhere on the page. Neither is a write receipt.
+  // Never query or click Add again. Both callers navigate to the fixed cart
+  // document and verify the actual lines before they can do anything else.
+  await page.getByRole("link", { name: "View cart", exact: true }).first().waitFor({ state: "visible", timeout: 5_000 });
+  await assertBuildPage(page);
+  cartReadChecks.get(page)?.();
 }
 
 const addressText = (value: string) => value.normalize("NFKC").toLocaleLowerCase("en-US").replace(/[^\p{L}\p{N}]/gu, "");
@@ -439,6 +444,18 @@ export async function readEmersonCartItems(page: Page): Promise<CartItem[]> {
     items.push({ supplierSku: [...skus][0], quantity: count });
   }
   if (new Set(items.map((item) => item.supplierSku)).size !== items.length) throw new CartStop("cart_not_verified");
+  // Product links on their own can be recommendations. Cross-check every
+  // rendered total and independent removal control against the parsed rows so
+  // a newly formatted or partly loaded extra line can't silently disappear.
+  const expectedUnits = items.reduce((n,item) => n + item.quantity, 0);
+  const totals = page.getByRole("heading", { name: /^[\d,]+\s+units?$/i });
+  for (const total of await totals.all()) {
+    const units = (await total.innerText()).trim().match(/^(\d+)\s+units?$/i);
+    if (!units || Number(units[1]) !== expectedUnits) throw new CartStop("cart_not_verified");
+  }
+  const removals = await page.getByRole("button", { name: "Remove", exact: true }).count();
+  if (removals && removals !== items.length) throw new CartStop("cart_not_verified");
+  cartReadChecks.get(page)?.();
   return items;
 }
 
@@ -647,7 +664,7 @@ async function runEmersonCartTest(openPage: () => Promise<Page>, capture?: Captu
     await navigate(page, new URL("/checkout", page.url()).href); // Emerson's View cart document; shipping and payment are blocked.
     await page.getByRole("spinbutton", { name: "Item quantity widget", exact: true }).first().waitFor({state:"visible", timeout:15_000});
     const items = await readEmersonCartItems(page);
-    if (!items.some(item => item.supplierSku === testItem.supplierSku && item.quantity === 1)) return "cleanup_unverified";
+    if (!emersonCartItemsMatch(items, [testItem])) return "cleanup_unverified";
     stage = "remove";
     const exactRow = page.locator('div[data-e2e$="-wrapper"]').filter({
       has: page.locator('a[href$="/DY0007"]'),

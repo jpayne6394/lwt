@@ -56,7 +56,7 @@ test("shipping comparison permits punctuation/case formatting but never drops an
 });
 
 function cartPage(rows: Array<{ sku: string; input: string; accessible?: string; href?: string }>): Page {
-  return { locator: (selector: string) => {
+  return { getByRole: () => ({ all: async () => [], count: async () => 0 }), locator: (selector: string) => {
     assert.equal(selector, 'div[data-e2e$="-wrapper"]');
     return { all: async () => rows.map(row => ({
       getByRole: (role: string, options: { name: string; exact: boolean }) => {
@@ -275,7 +275,7 @@ function providerHarness(options: { shopStatus?: number; passwordPrompt?: boolea
     frameLocator: () => ({ getByRole: () => loc("never") }),
     getByText: (text: string) => loc(text === "Your cart is empty" ? "empty" : "label"),
     getByRole: (role: string, settings: { name?: string | RegExp } = {}) => {
-      if (role === "heading") return loc("heading");
+      if (role === "heading") return loc(settings.name instanceof RegExp ? "never" : "heading");
       if (role === "button" && settings.name === "Quick Order") return loc("never");
       if (matches(settings.name, "Toggle profile account settings")) return loc("profile");
       if (role === "button" && matches(settings.name, `Cart (${cart.reduce((sum, row) => sum + row.quantity, 0)})`)) return loc("cartbutton");

@@ -14,12 +14,14 @@ const command: SupplierCartPrepareCommand = {
 };
 const browser=await chromium.launch({executablePath:process.env.CHROMIUM_BIN,
   args:["--disable-background-networking","--host-resolver-rules=MAP * ~NOTFOUND"]});
-const cases=["existing","normal","savedCard","disguised","redirect","unknown","replay"] as const;
+const cases=["existing","normal","savedCard","disguised","redirect","unknown","replay",
+  "replacedAdd","duplicateView","badUnits","wrongLine","extraLine","lostLineOnReload"] as const;
 async function check(scenario:typeof cases[number],width:number) {
   const ctx=await browser.newContext({offline:true,serviceWorkers:"block",viewport:{width,height:844}});
   const page=await ctx.newPage();
   const problems:string[]=[];
-  let blocks=0, accepted=0, delivery=0, paymentClicks=0, clicks=0, replies=0;
+  let blocks=0, accepted=0, delivery=0, paymentClicks=0, clicks=0, replies=0, summaries=0;
+  const replaces = ["replacedAdd","duplicateView","wrongLine","lostLineOnReload"].includes(scenario);
   page.on("requestfinished", req=>{ if(req.method()==="POST") replies++; });
   page.on("console", m=>{if(m.text()==="paid")paymentClicks++; if(m.text()==="add")clicks++;});
   page.on("pageerror",()=>problems.push("page error"));
@@ -36,16 +38,26 @@ async function check(scenario:typeof cases[number],width:number) {
       <button>300 tablets</button><input aria-label="Quantity selector" type="number" value="1" aria-valuenow="1"
       data-testid="aviary-quantity-selector-input"><button id="add">Add to cart</button>
       <a hidden id="view" href="/checkout">View cart</a></section>
+      ${scenario==="duplicateView"?'<aside><a href="/checkout">View cart</a><button onclick="console.log(\'add\')">Add to cart</button></aside>':""}
       <script>add.onclick=async()=>{
         console.log("add");
         const send=()=>fetch("/graphql",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({
           operationName:"Add",query:${JSON.stringify(query)}})}).then(r=>r.json()).catch(()=>null);
         await send(); if(${scenario==="replay"})await send();
         // A misleading success screen must never override a refused write.
-        basket.textContent="Cart (1)"; view.hidden=false;
+        basket.textContent="Cart (1)"; view.hidden=false; if(${replaces})add.remove();
       }</script>`;
-    if(u.pathname==="/checkout")return `<div data-e2e="line-wrapper"><a href="/products/detail/pack/DY0007">Item</a>
-      <input type="number" aria-label="Item quantity widget" aria-valuenow="1" value="1" data-e2e="product-quantity-input"></div>`;
+    if(u.pathname==="/checkout"){
+      summaries++;
+      const wrong = scenario==="wrongLine" || (scenario==="lostLineOnReload" && summaries===2);
+      return `<h1>Order summary</h1><h5>${scenario==="badUnits"?"2 Units":"1 Unit"}</h5>
+        <div data-e2e="line-wrapper"><a href="/products/detail/pack/${wrong?"DY0003":"DY0007"}">Item</a>
+          <div role="spinbutton" aria-label="Item quantity widget" aria-valuenow="1">
+            <input type="text" aria-label="Quantity" value="1" data-e2e="product-quantity-input">
+          </div><button>Remove</button></div>
+        ${scenario==="extraLine"?'<div><a href="/products/detail/pack/OTHER">Other</a><input aria-label="Quantity" value="1"><button>Remove</button></div>':""}
+        <aside><a href="/products/detail/pack/DY0007">Suggested</a><a href="/products/detail/pack/OTHER">Suggested</a></aside>`;
+    }
     if(u.pathname==="/checkout/shipping"){
       delivery++;
       return `<label><input type="checkbox" id="billing" onchange="localStorage.separate='yes'">Shipping &amp; billing address are the same</label>
@@ -87,17 +99,29 @@ async function check(scenario:typeof cases[number],width:number) {
     assert.deepEqual(problems,[]);
     assert.deepEqual([result.paymentSubmitted,result.orderSubmitted,paymentClicks],[false,false,0]);
     assert.equal(clicks,scenario==="existing"?0:1);
-    assert.equal(accepted,["normal","redirect","replay"].includes(scenario)?1:0);
-    if(scenario==="normal") {
+    assert.equal(accepted,query===normal && scenario!=="existing"?1:0);
+    if(scenario==="normal" || scenario==="replacedAdd" || scenario==="duplicateView") {
+      assert.equal(summaries,2);
       assert.equal(result.status,"prepared");assert.equal(result.shippingMatches,true);
       assert.deepEqual(result.items,[{supplierSku:"DY0007",quantity:1}]);
       assert.equal(delivery,2);assert.equal(blocks,0);assert.equal(replies,1);
     }else if(scenario==="existing") {
       assert.equal(result.reason,"unexpected_existing_cart");assert.equal(delivery,0);
+    }else if(["badUnits","wrongLine","extraLine","lostLineOnReload"].includes(scenario)){
+      assert.equal(result.status,"unknown");assert.equal(result.reason,"cart_not_verified");
+      assert.equal(delivery,scenario==="lostLineOnReload"?1:0);
+      assert.equal(summaries,scenario==="lostLineOnReload"?2:1);
     }else {
       assert.equal(result.status,"unknown");assert.equal(delivery,0);assert.equal(blocks,1);
     }
   }finally{await ctx.close();}
 }
-try{for(const width of [1440,390]) for(const scenario of cases)await check(scenario,width);}
+try{
+  let failures=0;
+  for(const width of [1440,390]) for(const scenario of cases) {
+    try{await check(scenario,width);}
+    catch(error){console.error({width,scenario,error});failures++;}
+  }
+  assert.equal(failures,0);
+}
 finally{await browser.close();}
