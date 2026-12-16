@@ -191,7 +191,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     return this.#ordered(async () => {
       const { inspectCurrentEmersonCart } = await import("./emerson-cart-adapter.ts");
       try {
-        const state = await this.#withShop(page => inspectCurrentEmersonCart(this.#cartSession(),this.#launchCartBrowser,page));
+        const state = await inspectCurrentEmersonCart(this.#cartSession(),this.#launchCartBrowser,this.#shop);
         this.#rememberRefusal(state);
         return state;
       } catch (error) {

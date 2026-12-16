@@ -1,5 +1,15 @@
 # Emerson cart readiness · 2026-12-13
 
+## December 16 · Verify the sequence including the empty-cart inspection
+
+LWT implementation. The existing ten workspace decisions below and in the paired Synapse recovery brief still apply. The employee checks account access, requests an exact stock read, checks the current cart and separately initiates a single preparation. Check the whole sequence against deployed worker `600d1d8` with an offline tab-bound account. Preserve the inspection's read-only restrictions, account checks, existing cart, separate approval and payment boundaries. Stop on a refusal. The live entry challenge preceded the login form and remains independent of this regression.
+
+**Reproduced and fixed locally.** In the joined offline run, the initial sign-in and exact stock check worked. The empty-cart check then closed the verified browser, so preparation opened another page, lost the simulated sign-in and stopped before Add. This occurred at both 1440 and 390 pixels. The inspection now verifies the empty cart twice, captures the resulting session once and returns only the original verified tab to the same adapter for up to 60 idle seconds. The next authorized action independently rechecks the account and cart. A refusal, uncertain cart, existing item or edit ends the handoff. No password, cookie or browser tab passes to Synapse.
+
+**Verification.** With the local Synapse branch `codex/lwt-emerson-access-dec16` and relay files from `a086798`, `npm run check:emerson-dispatch -- "$synapse" "$env:TEMP\gateway" --orders` passed six scenarios. Each positive case used one page, one sign-in, one exact stock check and a single Add. The cart and delivery details matched twice and the saved result survived reload. A refusal and a nonempty cart caused zero edits. The same command without `--orders` passed 16 dispatch cases. `npm run check` passed 313 tests, `npm run check:emerson` passed all five offline suites and the targeted TypeScript check passed. Full commands are in the paired Synapse recovery brief.
+
+**Live decision.** The account check on December 16 confirmed a matching configuration and no existing session. It never contacted Emerson. The last documented supplier entry still stopped at Cloudflare before form entry. The owner needs a supported path for each operation from [Emerson Support](https://help.emersonecologics.com/articles/contact-support). Keep the daily hold and preserve any existing cart. No deployment, supplier login, supplier cart edit or schedule change was made.
+
 ## December 16 · Keep the authorized account tab for the next job
 
 **LWT implementation.** Inventory and Orders share the configured supplier adapter. Keep the existing account and single-use Synapse grants. An authenticated read may leave the worker's own page available briefly for the next authorized check, test or preparation on that adapter. Every cart operation must still check access and cart contents again. Do not accept a browser handle from another worker, another supplier, a client or an operator.

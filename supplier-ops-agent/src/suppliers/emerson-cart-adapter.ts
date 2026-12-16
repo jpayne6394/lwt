@@ -1,4 +1,5 @@
-import type { Browser, Locator, Page, Request } from "playwright";
+import type { Browser, Locator, Page, Request, Route } from "playwright";
+import type { EmersonVerifiedShop } from "./emerson-verified-shop.ts";
 import type { BrowserSession } from "./emerson-session-memory.ts";
 import { observeHeldSignIn, type ObserveSignIn, type SessionNotice } from "./emerson-session-view.ts";
 import { launchEmersonBrowserRuntime as launchSupplierBrowser } from "./browser-launcher.ts";
@@ -572,11 +573,16 @@ export type CurrentEmersonCart = "cart_empty_now" | "existing_cart" | "cart_unco
  * A read never supplies historical proof of a test or a prepared order.
  */
 export async function inspectCurrentEmersonCart(session: BrowserSession, launch = launchSupplierBrowser,
-  verifiedPage?: Page): Promise<CurrentEmersonCart> {
+  lease?: EmersonVerifiedShop): Promise<CurrentEmersonCart> {
   let browser: Browser | undefined;
+  let retained = false;
   try {
+    const held = await lease?.take();
     let page: Page;
-    if (verifiedPage) page = verifiedPage;
+    if (held) {
+      browser = held.browser;
+      page = held.page;
+    }
     else {
       browser = await launch();
       const fresh = await browser.newContext({ serviceWorkers:"block", acceptDownloads:false });
@@ -588,7 +594,7 @@ export async function inspectCurrentEmersonCart(session: BrowserSession, launch 
     const shop = new URL("/shop", session.storefront ?? ORIGIN);
     assertEmersonCartNavigation(shop.href);
     let uncertain = false;
-    await context.route("**/*", async route => {
+    const readOnly = async (route: Route) => {
       const request = route.request(), url = new URL(request.url());
       const portal = url.hostname === "emersonecologics.com" || url.hostname.endsWith(".emersonecologics.com");
       const read = ["GET","HEAD","OPTIONS"].includes(request.method());
@@ -600,7 +606,8 @@ export async function inspectCurrentEmersonCart(session: BrowserSession, launch 
         return route.abort("blockedbyclient");
       }
       return route.continue();
-    });
+    };
+    await context.route("**/*", readOnly);
     for (let pass = 0; pass < 2; pass++) {
       const response = await page.goto(shop.href, { waitUntil:"domcontentloaded", timeout:20_000 });
       if (response && ([403,429].includes(response.status()) || response.headers()["cf-mitigated"] === "challenge")) return "challenge_required";
@@ -609,8 +616,30 @@ export async function inspectCurrentEmersonCart(session: BrowserSession, launch 
       await verifyEmptyEmersonCart(page);
       if (uncertain || page.url() !== shop.href || !await createEmersonAccountVerifier(page,SUPPLIER)()
         || page.url() !== shop.href) return "cart_unconfirmed";
-      await session.verified(page);
       cartReadChecks.get(page)?.();
+    }
+    // One session capture advances its version. Commit only the final page
+    // after both independent checks agree, never the first half of a check.
+    if (uncertain) return "cart_unconfirmed";
+    await session.verified(page);
+    cartReadChecks.get(page)?.();
+    // Preserve only the original account tab. The next job still installs
+    // its own policy and verifies the account and empty cart again.
+    if (held && lease && !uncertain) {
+      if (!session.current?.() || page.url() !== shop.href) return "cart_unconfirmed";
+      lease.confirm(page);
+      if (await lease.offer(held.browser, page)) {
+        try {
+          // The idle page is already paused. Remove only this inspection's
+          // handler, never a pre-existing account or browser restriction.
+          await context.unroute("**/*", readOnly);
+          cartReadChecks.get(page)?.();
+          if (uncertain || !session.current() || page.url() !== shop.href) return "cart_unconfirmed";
+          retained = true;
+        } finally {
+          if (!retained) lease.discard();
+        }
+      }
     }
     return uncertain ? "cart_unconfirmed" : "cart_empty_now";
   } catch (error) {
@@ -618,7 +647,7 @@ export async function inspectCurrentEmersonCart(session: BrowserSession, launch 
     if (error instanceof CartStop && error.reason === "unexpected_existing_cart") return "existing_cart";
     const kind = error instanceof CartStop ? error.reason : error instanceof SupplierAdapterError ? error.kind : undefined;
     return kind === "verification_required" ? "challenge_required" : kind === "two_factor_required" ? "mfa_required" : "cart_unconfirmed";
-  } finally { await browser?.close().catch(() => undefined); }
+  } finally { if (!retained) await browser?.close().catch(() => undefined); }
 }
 
 export type CartTestStatus = "passed" | "existing_cart" | "not_added" | "cleanup_unverified"

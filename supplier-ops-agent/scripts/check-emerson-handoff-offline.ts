@@ -2,6 +2,7 @@
  * Run unchanged on the base and candidate. A second context deliberately lacks the tab proof.
  */
 import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
 import { chromium, type Browser, type BrowserContext, type Route } from "playwright";
 import { createSerializedSupplierBrowserLauncher } from "../src/suppliers/browser-launcher.ts";
 import { EmersonCatalogSupplierAdapter } from "../src/suppliers/emerson-catalog-adapter.ts";
@@ -17,8 +18,13 @@ const command: SupplierCartPrepareCommand = {
 };
 const origin="https://emersonecologics.com";
 const cases=["inspect","inventory","fresh","reconcile","refused","late403","limited","occupied","duplicate","changed","wrongPack"] as const;
+const joined = process.argv.includes("--orders");
+const appRoot=process.argv[process.argv.indexOf("--dispatch")+1];
+const gateway=process.argv[process.argv.indexOf("--dispatch")+2];
 const dispatch = process.argv.includes("--dispatch")
   ? (await import(new URL("./emerson-dispatch-offline.mjs",import.meta.url).href)).runDispatch : undefined;
+if (joined && !dispatch) throw new Error("Use the pinned dispatch check with the Synapse and gateway roots");
+const workbench=joined ? (await import(pathToFileURL(appRoot+"/scripts/completion-audit/check-emerson-access.cjs").href)).default : undefined;
 const engine=await chromium.launch({executablePath:process.env.CHROMIUM_BIN,headless:true,
   args:["--disable-background-networking","--host-resolver-rules=MAP * ~NOTFOUND"]});
 
@@ -135,6 +141,16 @@ async function exercise(scenario:typeof cases[number],width:number) {
   });
   let result="";
   try{
+    if(workbench) {
+      const name=scenario==="refused"?"checkedColdStop":scenario==="occupied"?"checkedOccupied":"checkedFresh";
+      await workbench.runJoined(engine,width,adapter,command,name,gateway);
+      result=name;
+      assert.deepEqual([pages,unexpectedRenewals,forbidden,problems.length],[1,0,0,0]);
+      assert.deepEqual(edits,scenario==="fresh"?["add"]:[]);
+      assert.equal(forms,Number(scenario==="fresh"));
+      if(scenario==="fresh") assert.deepEqual([summaries,deliveries,units],[2,2,1]);
+      return;
+    }
     if(dispatch) {
       const receipt=await dispatch(adapter,command,scenario);
       result=receipt.reason??receipt.status;
@@ -165,6 +181,10 @@ async function exercise(scenario:typeof cases[number],width:number) {
     }
     if(scenario==="reconcile"){
       result=await adapter.inspectOrdersCart();
+      assert.equal(result,"cart_empty_now");
+      assert.equal(emptyReads,2);
+      assert.deepEqual(edits,[]);
+      assert.equal(await adapter.testCart(),"passed");
     }else if(scenario==="inventory" || scenario==="changed"){
       const receipt=await adapter.prepareCart(command);
       result=receipt.reason??receipt.status;
@@ -187,12 +207,12 @@ async function exercise(scenario:typeof cases[number],width:number) {
       changed:"cart_not_verified",wrongPack:"not_added"};
     assert.equal(result,expected[scenario]);
     assert.equal(pages,1);assert.equal(contexts.length,1);assert.equal(contexts[0].pages().length,0);
-    const cleanup=scenario==="inspect" || scenario==="fresh";
+    const cleanup=scenario==="inspect" || scenario==="fresh" || scenario==="reconcile";
     const build=scenario==="inventory" || scenario==="changed";
     assert.deepEqual(edits,cleanup?["add","remove"]:build||scenario==="duplicate"?["add"]:[]);
     assert.equal(summaries,build?2:cleanup||scenario==="duplicate"?1:0);
     assert.equal(deliveries,scenario==="inventory"?2:scenario==="changed"?1:0);
-    if(cleanup||scenario==="reconcile"){assert.equal(units,0);assert.equal(emptyReads,2);}
+    if(cleanup){assert.equal(units,0);assert.equal(emptyReads,scenario==="reconcile"?4:2);}
   }finally{
     console.log(JSON.stringify({offline:true,scenario,width,result,pages,edits,summaries,deliveries,emptyReads,units,forbidden,forms,unexpectedRenewals,problems}));
     for(const ctx of contexts)await ctx.close();
@@ -200,9 +220,10 @@ async function exercise(scenario:typeof cases[number],width:number) {
 }
 try{
   let failures=0;
+  if(workbench) await workbench.build();
   for(const width of [1440,390])for(const scenario of cases){
-    if(dispatch && ["inspect","fresh","reconcile"].includes(scenario))continue;
+    if(workbench ? !["fresh","refused","occupied"].includes(scenario) : dispatch && ["inspect","fresh","reconcile"].includes(scenario))continue;
     try{await exercise(scenario,width);}catch(error){console.error({scenario,width,error});failures++;}
   }
   assert.equal(failures,0);
-}finally{await engine.close()}
+}finally{workbench?.close();await engine.close()}

@@ -18,8 +18,8 @@ export class EmersonVerifiedShop {
   #held?: HeldShop;
   constructor(owner: Owner) { this.#owner = owner; }
 
-  // Only the successful, authenticated catalog reader calls this. The browser may
-  // belong to that reader or to the outer login that supplied its page.
+  // Only the authenticated catalog reader or a successful two-read empty
+  // inspection on its tab may offer a page. Never retain a tab after an edit.
   confirm(page: Page) {
     this.#verified.set(page, { version: this.#owner.version(), url: page.url() });
   }
