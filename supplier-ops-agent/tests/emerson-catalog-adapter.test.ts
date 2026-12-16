@@ -31,6 +31,33 @@ test("rendered Emerson cards retain an explicitly labelled suggested price", () 
   assert.equal(record("Your price $20.00")?.msrp, undefined);
 });
 
+function stockCard(status: string, size = "300 tablets", disabled = false) {
+  const add = { innerText: "Add to cart", disabled, getAttribute: () => null };
+  const card = {
+    innerText: ["Example", size, status, "Add to cart"].join("\n"),
+    querySelectorAll: (selector:string) => selector === "button" ? [add] : [],
+    querySelector: (selector:string) => selector.includes("dropdown") ? {innerText:size} : null,
+  };
+  const link = { closest: () => card, getAttribute: (key:string) => key === "href" ? "/products/detail/body/DY0007" : "Example" };
+  return renderedEmersonRecords([link as unknown as Element])[0]?.available;
+}
+
+test("an enabled Add button and a stock reminder never count as affirmative stock", () => {
+  for (const label of ["", "Notify me when in stock", "Back in stock soon", "Not in stock yet", "In stock\nBackordered"]) {
+    assert.equal(stockCard(label), undefined, label);
+  }
+  assert.equal(stockCard("In stock", "150 tablets"), undefined);
+  assert.equal(stockCard("In stock", "300 tablets", true), undefined);
+  assert.equal(stockCard("In stock"), true);
+  assert.equal(stockCard("Availability: In stock"), true);
+});
+
+test("explicitly unavailable cards cannot report in stock even if they allow backorders", () => {
+  for (const label of ["Out of stock", "Sold out", "Currently unavailable", "Discontinued", "Backordered"]) {
+    assert.equal(stockCard(label), false, label);
+  }
+});
+
 test("normal Emerson reCAPTCHA legal footer is not an active verification challenge", () => {
   assert.equal(emersonChallengeCode("This page is protected by reCAPTCHA, and subject to Google Privacy Policy and Terms of Service."), null);
   assert.equal(emersonChallengeCode("Please verify you are human"), "verification_required");

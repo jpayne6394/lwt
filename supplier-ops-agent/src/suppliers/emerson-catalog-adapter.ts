@@ -1360,7 +1360,7 @@ export async function readRenderedEmersonCatalog(
     const productLinks = catalogPage.locator('a[data-testid="go-to-pdp"]');
     progress("catalog_readback");
     await productLinks.first().waitFor({ state: "visible", timeout: 20_000 }).catch(() => undefined);
-    const records = await catalogPage.$$eval('a[data-testid="go-to-pdp"]', renderedEmersonRecords);
+    const records = await catalogPage.$$eval('a[data-testid="go-to-pdp"]', renderedEmersonRecords, emersonStockLabels);
     // Product loading can rotate the existing session after the header
     // appears. Recheck account proof, then hand off before releasing the browser.
     if (session) {
@@ -1410,7 +1410,14 @@ export async function readRenderedEmersonCatalog(
   }
 }
 
-export function renderedEmersonRecords(links: Element[]): Record<string, unknown>[] {
+// These patterns are also passed explicitly to the serialized browser callback.
+// "Notify when in stock" and an enabled Add control are not stock observations.
+export const emersonStockLabels = {
+  positive: /^[ \t]*(?:(?:availability|stock status)[ \t]*:[ \t]*)?in[ -]stock[.!]?[ \t]*$/im,
+  negative: /\b(?:out of stock|back[ -]?order(?:ed)?|sold out|currently unavailable|discontinued)\b/i,
+};
+
+export function renderedEmersonRecords(links: Element[], labels = emersonStockLabels): Record<string, unknown>[] {
   return links.flatMap((link) => {
     const href = link.getAttribute("href") ?? "";
     const parts = href.split("/").filter(Boolean);
@@ -1429,8 +1436,13 @@ export function renderedEmersonRecords(links: Element[]): Record<string, unknown
     const prices = Array.from(card.innerText.matchAll(/\$\s*([0-9]+(?:\.[0-9]{1,2})?)/g))
       .map((match) => Number(match[1]))
       .filter(Number.isFinite);
-    const addButton = Array.from(card.querySelectorAll<HTMLButtonElement>("button"))
-      .find((button) => /add to cart/i.test(button.innerText));
+    const addButtons = Array.from(card.querySelectorAll<HTMLButtonElement>("button"))
+      .filter((button) => /^add to cart$/i.test(button.innerText.trim()));
+    const enabled = addButtons.length === 1 && !addButtons[0].disabled && addButtons[0].getAttribute("aria-disabled") !== "true";
+    const yes = labels.positive.test(card.innerText), no = labels.negative.test(card.innerText);
+    const ambiguous = card.querySelectorAll('a[data-testid="go-to-pdp"]').length > 1 ||
+      !!card.closest?.('[aria-busy="true"]') || !!card.querySelector('[aria-busy="true"]') ||
+      (sku.toUpperCase() === "DY0007" && !/^300\s*(tablets?|tabs?)$/i.test(variant));
     const image = card.querySelector<HTMLImageElement>('img[data-testid="aviary-product-image"]')?.src;
 
     return [{
@@ -1439,8 +1451,7 @@ export function renderedEmersonRecords(links: Element[]): Record<string, unknown
       sku,
       cost: prices.at(-1),
       ...(recommended ? { msrp: recommended[1] } : {}),
-      available: /\b(?:out of stock|sold out|back[ -]?order(?:ed)?)\b/i.test(card.innerText) ? false
-        : addButton && !addButton.disabled && addButton.getAttribute("aria-disabled") !== "true" ? true : undefined,
+      available: ambiguous || yes === no ? undefined : no ? false : enabled ? true : undefined,
       url: new URL(href, link.baseURI || "https://emersonecologics.com").toString(),
       image,
     }];

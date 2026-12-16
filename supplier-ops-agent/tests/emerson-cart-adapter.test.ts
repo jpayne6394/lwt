@@ -33,7 +33,8 @@ test("request guard blocks payment/order operations even outside document naviga
     assert.equal(emersonCartRequestAllowed("https://www.emersonecologics.com/graphql", "POST", JSON.stringify({ operationName: operation })), false);
   }
   assert.equal(emersonCartRequestAllowed("https://www.emersonecologics.com/checkout/shipping", "GET"), true);
-  assert.equal(emersonCartRequestAllowed("https://www.emersonecologics.com/graphql", "POST", '{"operationName":"addToCart"}'), true);
+  // A label is insufficient. The operation body and a matching one-use edit must both exist.
+  assert.equal(emersonCartRequestAllowed("https://www.emersonecologics.com/graphql", "POST", '{"operationName":"addToCart"}'), false);
 });
 
 test("cart equality requires all exact SKU quantities, never extra lines or a related size", () => {

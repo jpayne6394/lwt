@@ -12,6 +12,10 @@ const command: SupplierCartPrepareCommand = { protocolVersion: "supplier_cart_pr
     city: "Richmond", province: "Virginia", postalCode: "23220", country: "US" } };
 test("prepare contract requires exact data and rejects caller instructions or payment fields", () => {
   assert.deepEqual(parseSupplierCartPrepareCommand(command), command);
+  for (const extra of [{approved:true},{humanApproved:true},{checkout:true},{cardOnFile:true},{paymentMethodId:"fixture"},{submitOrder:true}]) {
+    assert.equal(parseSupplierCartPrepareCommand({...command,...extra}),null);
+    assert.equal(parseSupplierCartPrepareCommand({...command,shipping:{...command.shipping,...extra}}),null);
+  }
   for (const invalid of [{ ...command, url: "https://evil.test" }, { ...command, pay: true }, { ...command, shipping: { ...command.shipping, firstName: "" } },
     { ...command, items: [...command.items, command.items[0]] }, { ...command, items: [{ ...command.items[0], quantity: 0 }] },
     { ...command, items: [{ ...command.items[0], supplierSku: "<script>" }] }, { ...command, shipping: { ...command.shipping, address1: "bad\nheader" } }]) {

@@ -1,5 +1,17 @@
 # Emerson cart readiness · 2026-12-13
 
+## December 15 · Human-only purchase and stock evidence
+
+**Owner decision.** The agent's final step is a verified prepared cart. Only people approve, submit and pay in the supplier interface. No saved card, purchase confirmation or payment action can be delegated. The order contract rejects extra approval and payment fields. An occupied cart is left intact. A missing result never authorizes a repeat.
+
+**Activity goal pending owner confirmation.** [Emerson documents a single saved cart](https://help.emersonecologics.com/articles/searching-for-products-in-the-emerson-catalog). Follow one Shopify order through Synapse and the worker at a time. Keep separate recipients and drafts. Verify the exact selected patient shipping address after reload. Staff compare both systems, decide and handle any purchase themselves. A later draft must wait for staff and a fresh empty-cart check. No automatic queue or purchase trigger was enabled.
+
+**Inventory.** Before the change, a synthetic card with an enabled Add button could report stock when it said discontinued, currently unavailable or had no status. The browser now requires a distinct positive label on the correct card or selected pack. Ambiguous, loading and missing evidence remain unknown. [Emerson distinguishes backorders from available stock](https://help.emersonecologics.com/articles/backorders-out-of-stocks-and-approximate-restock-dates). Orderability alone does not establish availability or a unit count.
+
+**Request checks.** A cart browser can allow one matching edit at a time. The guard parses the supplier UI's request, limits writes to the current step, blocks opaque or compound writes and stops on redirects. A preparation cannot remove items. A reversible test cannot change shipping. No order or payment operation is on the list. The test operations are synthetic examples. Live supplier request shapes have not been verified. An unsupported request can stop a legitimate cart. Never loosen this guard to get a passing result.
+
+**Offline evidence.** Run the three scripts below and `CHROMIUM_BIN=/path/to/chromium node --experimental-strip-types scripts/check-emerson-review-only.ts`. The fourth script exercises the actual request guard with a disconnected browser and a fake transport. At 1440 and 390 pixels, two existing items caused zero edits. A fresh cart prepared one unit and reread the selected address. A saved-card request, compound purchase, unknown operation, redirect and duplicate write each failed closed even with a simulated success message. No payment or submission control was clicked. There were 14 guard cases and 305 passing unit tests. Full-project type checking retained the 21 existing diagnostics. No live cart, deployment or customer information was involved.
+
 ## December 15 · Refused entry and interrupted one-item check
 
 LWT implementation. The existing ten decisions below still govern Orders. The paired Synapse draft records both workspaces in `docs/EMERSON_CART_PREPARATION.md`. Keep the same supplier worker, account, approvals and portal. Do not switch hosts, route around access checks, import browser state or start an unattended recovery.

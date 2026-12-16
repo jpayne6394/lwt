@@ -3,8 +3,17 @@ import type { BrowserSession } from "./emerson-session-memory.ts";
 import { observeHeldSignIn, type ObserveSignIn, type SessionNotice } from "./emerson-session-view.ts";
 import { launchEmersonBrowserRuntime as launchSupplierBrowser } from "./browser-launcher.ts";
 import { cartPrepareReceipt, type SupplierCartPrepareCommand, type SupplierCartPrepareReceipt, type SupplierCartPrepareReason } from "./cart-preparation.ts";
-import { activeEmersonChallenge, createEmersonAccountVerifier, DEFAULT_CATALOG_URL, requireEmersonSession, EmersonSessionExpiredError, emersonSessionCookies } from "./emerson-catalog-adapter.ts";
+import { activeEmersonChallenge, createEmersonAccountVerifier, DEFAULT_CATALOG_URL, emersonStockLabels, requireEmersonSession, EmersonSessionExpiredError, emersonSessionCookies } from "./emerson-catalog-adapter.ts";
 import { SupplierAdapterError } from "./types.ts";
+import { createCartPolicy, emersonCartRequestAllowed, type CartEdit } from "./emerson-cart-policy.ts";
+export { emersonCartRequestAllowed } from "./emerson-cart-policy.ts";
+
+const policies = new WeakMap<Page, ReturnType<typeof createCartPolicy>>();
+function permitCartEdit(page: Page, edit: CartEdit) {
+  const policy = policies.get(page);
+  if (!policy || policy.refused) throw new CartStop("cart_not_verified");
+  policy.permit(edit);
+}
 
 const SUPPLIER = "emerson-ecologics";
 const ORIGIN = new URL(DEFAULT_CATALOG_URL).origin;
@@ -51,6 +60,7 @@ async function assertCartReady(page: Page, control: Locator) {
 }
 
 async function assertBuildPage(page: Page) {
+  if (policies.get(page)?.refused) throw new CartStop("cart_not_verified");
   assertEmersonCartNavigation(page.url());
   const challenge = await activeEmersonChallenge(page);
   if (challenge) throw new CartStop(challenge);
@@ -58,6 +68,8 @@ async function assertBuildPage(page: Page) {
 }
 
 async function navigate(page: Page, href: string) {
+  if (policies.get(page)?.refused) throw new CartStop("cart_not_verified");
+  policies.get(page)?.reset();
   assertEmersonCartNavigation(href);
   const response = await page.goto(href, { waitUntil: "domcontentloaded", timeout: 20_000 });
   // Error documents can contain previously rendered product or cart controls.
@@ -203,7 +215,7 @@ async function selectEmersonVariant(page: Page, href: string, item: { supplierSk
   return { primary, readCode, pack };
 }
 
-const unavailableLabel = /\b(?:out of stock|back[ -]?order(?:ed)?|sold out|currently unavailable|discontinued)\b/i;
+const unavailableLabel = emersonStockLabels.negative;
 
 /** Exact search may return the default pack. Never copy its price or count. */
 export async function readEmersonPackStock(page: Page, parent: string, sku: string, parentCode = "DY0001"): Promise<Record<string,unknown> | null> {
@@ -226,8 +238,11 @@ export async function readEmersonPackStock(page: Page, parent: string, sku: stri
     const enabled = await visible(add) && await add.isEnabled() && (await add.getAttribute("aria-disabled")) !== "true";
     await assertBuildPage(page);
     if (!title || !packageHint || await readCode() !== sku || !await selectedPack(primary, packageHint)) return null;
-    // A disabled button alone can also mean an account or brand restriction.
-    const available = unavailableLabel.test(text) ? false : enabled ? true : undefined;
+    // Confirm the label belongs to the selected pack and survived the variant update.
+    const yes = emersonStockLabels.positive.test(text), no = unavailableLabel.test(text);
+    const unstable = await primary.evaluate(el => !!el.closest('[aria-busy="true"]') || !!el.querySelector('[aria-busy="true"]'))
+      || await primary.innerText({ timeout: 2_000 }) !== text;
+    const available = unstable || yes === no ? undefined : no ? false : enabled ? true : undefined;
     return { sku, title: title.toLowerCase().includes(packageHint.toLowerCase()) ? title : title + " (" + packageHint + ")", available };
   } catch (error) {
     if (error instanceof CartStop) {
@@ -287,6 +302,7 @@ async function checkExactEmersonItem(page: Page, item: SupplierCartPrepareComman
 async function addExactEmersonItem(page: Page, item: SupplierCartPrepareCommand["items"][number], expectedTotal: number, beforeMutation: () => void | Promise<void>) {
   const add = await checkExactEmersonItem(page, item, expectedTotal,true);
   await beforeMutation(); // Timeout after this point cannot safely be retried, even if the response was lost.
+  permitCartEdit(page, "add");
   await add.click({ timeout: 10_000, noWaitAfter: true });
   await page.getByRole("button", { name: new RegExp(`^Cart\\s*\\(${expectedTotal}\\)$`) })
     .waitFor({ state: "visible", timeout: 20_000 });
@@ -336,7 +352,7 @@ async function applyEmersonShipping(page: Page, shipping: SupplierCartPrepareCom
   const existing = await matchingShippingRadio(page, shipping, sourceState, true);
   if (existing) {
     await assertBuildPage(page);
-    if (!(await existing.isChecked())) { beforeMutation(); await existing.check({ timeout: 5_000 }); }
+    if (!(await existing.isChecked())) { beforeMutation(); permitCartEdit(page,"shipping"); await existing.check({ timeout: 5_000 }); }
     if (!(await existing.isChecked()) || await billingSame.isChecked()) throw new CartStop("shipping_mismatch");
     return sourceState;
   }
@@ -360,7 +376,7 @@ async function applyEmersonShipping(page: Page, shipping: SupplierCartPrepareCom
     await modal.waitFor({ state: "hidden", timeout: 5_000 });
     await assertBuildPage(page);
     if (await billingSame.isChecked()) throw new CartStop("shipping_mismatch");
-    if (!(await mappedExisting.isChecked())) { beforeMutation(); await mappedExisting.check({ timeout: 5_000 }); }
+    if (!(await mappedExisting.isChecked())) { beforeMutation(); permitCartEdit(page,"shipping"); await mappedExisting.check({ timeout: 5_000 }); }
     if (!(await mappedExisting.isChecked()) || await billingSame.isChecked()) throw new CartStop("shipping_mismatch");
     return candidates[0];
   }
@@ -376,6 +392,7 @@ async function applyEmersonShipping(page: Page, shipping: SupplierCartPrepareCom
   if (await state.inputValue() !== candidates[0].value || await billingSame.isChecked()) throw new CartStop("shipping_mismatch");
   await assertBuildPage(page);
   beforeMutation();
+  permitCartEdit(page, "address");
   await modal.getByRole("button", { name: "Save address", exact: true }).click({ timeout: 10_000, noWaitAfter: true });
   await modal.waitFor({ state: "hidden", timeout: 20_000 });
   await assertBuildPage(page);
@@ -384,6 +401,7 @@ async function applyEmersonShipping(page: Page, shipping: SupplierCartPrepareCom
   if (!(await radio.isChecked())) {
     if (await billingSame.isChecked()) throw new CartStop("shipping_mismatch");
     beforeMutation();
+    permitCartEdit(page, "shipping");
     await radio.check({ timeout: 5_000 });
   }
   if (!(await radio.isChecked()) || await billingSame.isChecked()) throw new CartStop("shipping_mismatch");
@@ -393,22 +411,11 @@ async function applyEmersonShipping(page: Page, shipping: SupplierCartPrepareCom
 /** Only observed catalog/cart/shipping documents; no payment, order, or account-administration navigation. */
 export function assertEmersonCartNavigation(value: string): void {
   const url = new URL(value);
+  if (!emersonCartRequestAllowed(value,"GET") || url.hash || [...url.searchParams.keys()].some(key => url.pathname !== "/shop" || key !== "query"))
+    throw new CartStop("cart_not_verified");
   if (url.protocol !== "https:" || url.port || url.username || url.password || !["emersonecologics.com", "www.emersonecologics.com"].includes(url.hostname)
     || !(/^\/(?:shop|emerson|login)?\/?$/.test(url.pathname) || /^\/products\/detail\//.test(url.pathname)
       || /^\/checkout(?:\/shipping)?\/?$/.test(url.pathname))) throw new CartStop("cart_not_verified");
-}
-
-/** Defense in depth against final financial actions, including recognizable GraphQL mutations. */
-export function emersonCartRequestAllowed(urlValue: string, method: string, body = ""): boolean {
-  let url: URL;
-  try { url = new URL(urlValue); } catch { return false; }
-  if (!/^https?:$/.test(url.protocol) || /\/(?:payments?|pay|place[-_]?order|submit[-_]?order|complete[-_]?checkout|orders?)(?:\/|$)/i.test(url.pathname)
-    || /^\/checkout\/(?:payment|review|confirm|complete|submit)(?:\/|$)/i.test(url.pathname)) return false;
-  if (!['GET', 'HEAD', 'OPTIONS'].includes(method.toUpperCase())) {
-    if (/^\/checkout\/?$/i.test(url.pathname)
-      || /(?:place|submit|create|complete|capture|charge|refund|authorize)[A-Za-z_]*(?:Order|Payment|Checkout)|(?:Order|Payment)(?:Create|Submit|Place|Capture|Charge|Refund)/i.test(body)) return false;
-  }
-  return true;
 }
 
 export async function readEmersonCartItems(page: Page): Promise<CartItem[]> {
@@ -452,16 +459,38 @@ async function holdAccountCheck(page: Page, error: unknown, observe?: ObserveSig
 
 async function openEmersonCartPage(page: Page, cartOnly: boolean, session?: BrowserSession, context = page.context(), origin = new URL(page.url()).origin) {
   trackCartReads(page);
+  const policy = createCartPolicy(cartOnly);
+  policies.set(page,policy);
+  await context.routeWebSocket?.("**/*", socket => { void socket.close(); });
   await context.route("**/*", async (route) => {
     const request = route.request();
-    if (request.isNavigationRequest() && request.frame().parentFrame() === null) {
-      try {
+    const doc = request.isNavigationRequest();
+    const deny = () => {
+      if (doc || /(^|\.)emersonecologics\.com$/i.test(new URL(request.url()).hostname)) policy.deny();
+      return route.abort("blockedbyclient");
+    };
+    try {
+      if (policy.refused) return deny();
+      if (doc) {
+        policy.reset();
+        if (request.frame() !== page.mainFrame() || request.method() !== "GET") return deny();
         assertEmersonCartNavigation(request.url());
-        if (cartOnly && /^\/checkout\/.+/.test(new URL(request.url()).pathname)) return route.abort("blockedbyclient");
-      } catch { return route.abort("blockedbyclient"); }
-    }
-    if (!emersonCartRequestAllowed(request.url(), request.method(), request.postData() ?? "")) return route.abort("blockedbyclient");
-    return route.continue();
+        if (cartOnly && /^\/checkout\/.+/.test(new URL(request.url()).pathname)) return deny();
+      }
+      if (request.method()==="POST" && (request.frame() !== page.mainFrame() ||
+        !/^application\/json(?:;|$)/i.test(request.headers()["content-type"] ?? ""))) return deny();
+      if (!policy.accept(request.url(),request.method(),request.postData() ?? "")) return deny();
+      // A redirect can otherwise inherit a method and body without a new route event.
+      if (doc || request.method()==="POST") {
+        const response = await route.fetch({maxRedirects:0,maxRetries:0,timeout:20_000});
+        try {
+          if (response.status()>=300 && response.status()<400) return deny();
+          await route.fulfill({response});
+        } finally { await response.dispose(); }
+        return;
+      }
+      return route.continue();
+    } catch { return deny(); }
   });
   page.setDefaultTimeout(5_000);
   const shop = new URL("/shop", origin).href;
@@ -628,6 +657,7 @@ async function runEmersonCartTest(openPage: () => Promise<Page>, capture?: Captu
     if (await remove.count() !== 1 || !await visible(remove)) return "cleanup_unverified";
     if (Number(await exactRow.locator('input[data-e2e="product-quantity-input"]').inputValue()) !== 1) return "cleanup_unverified";
     await assertBuildPage(page);
+    permitCartEdit(page, "remove");
     await remove.click({timeout:8_000});
     await exactRow.waitFor({state:"detached", timeout:15_000});
     stage = "final_empty";

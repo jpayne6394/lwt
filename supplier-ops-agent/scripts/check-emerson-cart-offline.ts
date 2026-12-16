@@ -88,7 +88,7 @@ async function exercise(scenario:string, width:number) {
           return html(`<script>if(sessionStorage.proof!=="1")throw Error("tab was lost")</script>
             <button aria-label="Account Dropdown">Account</button><div aria-busy="false">
             <a aria-label="Example" data-testid="go-to-pdp" href="/products/detail/pack/DY0007">Example</a>
-            <span data-testid="aviary-dropdown-button-base">300 tablets</span><button>Add to cart</button></div>`);
+            <span data-testid="aviary-dropdown-button-base">300 tablets</span><p>In stock</p><button>Add to cart</button></div>`);
         }
         denied.push("unexpected initial account request");return route.abort();
       }
@@ -110,7 +110,7 @@ async function exercise(scenario:string, width:number) {
         return html(`<button aria-label="Account Dropdown">Account</button><button id="cart">Cart (0)</button>
           <section data-testid="aviary-columns"><h2>Example</h2><h4>Sample brand</h4>
           <div data-testid="aviary-columns"><p>Item Code</p><p>DY0007</p></div>
-          <button>300 tablets</button><input type="number" aria-label="Quantity selector" value="1" aria-valuenow="1"
+          <p>In stock</p><button>300 tablets</button><input type="number" aria-label="Quantity selector" value="1" aria-valuenow="1"
           data-testid="aviary-quantity-selector-input" oninput="this.setAttribute('aria-valuenow',this.value)">
           <button onclick="const q=document.querySelector('input').value;localStorage.units=q;console.log('add:DY0007:'+q);cart.textContent='Cart ('+q+')';view.hidden=false">Add to cart</button>
           <a hidden id="view" href="/checkout">View cart</a></section><button>Add to cart</button>`);
@@ -122,6 +122,7 @@ async function exercise(scenario:string, width:number) {
           <button id="size" onclick="pack.hidden=false">150 tablets</button>
           ${scenario==="parentOtherAmbiguous"?'<button role="menuitemradio">90 capsules</button>':""}
           <button role="menuitemradio" hidden id="pack" onclick="sku.textContent='${scenario==="parentChanged"?"DY0009":"DY0007"}';size.textContent='${scenario==="parentOtherWrongSize"?"150 tablets":"300 tablets"}';this.hidden=true">300 tablets</button>
+          <p>${scenario==="parentNoStatus"?"":scenario==="parentNoStock"?"Discontinued":"In stock"}</p>
           <button ${scenario==="parentDisabled"?"disabled":""} onclick="console.log('add:forbidden')">Add to cart</button>
         </section>`);
       }
@@ -136,7 +137,7 @@ async function exercise(scenario:string, width:number) {
         if(lateGrid) return html(`<button aria-label="Account Dropdown">Account</button>
           <div id="grid" hidden aria-busy="false"><a aria-label="Example" data-testid="go-to-pdp"
            href="/products/detail/pack/DY0007">Example</a><span data-testid="aviary-dropdown-button-base">300 tablets</span>
-           <button>Add to cart</button></div>
+           <p>In stock</p><button>Add to cart</button></div>
           <script>setTimeout(async()=>{await finishGrid();
             ${overlap?"":"document.querySelector('button').textContent='Enter verification code';"}
             document.getElementById('grid').hidden=false;
@@ -145,7 +146,7 @@ async function exercise(scenario:string, width:number) {
         else if(rotate) await context.addCookies([{url:url.origin+"/",name:"session",value:"updated",httpOnly:true,secure:true}]);
         return html('<button aria-label="Account Dropdown">Account</button><div aria-busy="false">'+
           '<a aria-label="Example" data-testid="go-to-pdp" href="/products/detail/pack/DY0007">Example</a>'+
-          '<span data-testid="aviary-dropdown-button-base">300 tablets</span><button>Add to cart</button></div>');
+          '<span data-testid="aviary-dropdown-button-base">300 tablets</span><p>In stock</p><button>Add to cart</button></div>');
       }
       if((initialStock || rotate || configured) && url.pathname==="/shop" && !url.search) {
         const cookies=await context.cookies(url.href);
@@ -326,7 +327,7 @@ async function exercise(scenario:string, width:number) {
     if(parent && !inventoryFirst){
       if(scenario==="parentBlocked")await assert.rejects(adapter.lookupProduct("DY0007"),{kind:"verification_required"});
       else if(scenario==="parentChanged"||otherPack)assert.equal(await adapter.lookupProduct(requested),null);
-      else assert.equal((await adapter.lookupProduct("DY0007"))?.stockStatus,"unknown");
+      else assert.equal((await adapter.lookupProduct("DY0007"))?.stockStatus,scenario==="parentNoStock"?"out_of_stock":"unknown");
       assert.deepEqual([adds,renewals,shippingVisits,denied.length],[0,0,0,0]);
       console.log({scenario,width,adds,renewals});return;
     }
@@ -379,7 +380,7 @@ async function exercise(scenario:string, width:number) {
 }
 try{
   let failures=0;
-  for(const width of [1440,390])for(const scenario of ["signedChallenge","pendingSingle","refusedSingle","lateSingle","lateSingleTest","busySingle"]){
+  for(const width of [1440,390])for(const scenario of ["parentNoStatus","parentNoStock","signedChallenge","pendingSingle","refusedSingle","lateSingle","lateSingleTest","busySingle"]){
     try{await exercise(scenario,width);}catch(error){console.error(error);failures++;}
   }
   for(const width of [1440,390])for(const scenario of ["accountLostAtProduct","firstStockApproval","firstStockAccessDenied","firstStock","firstStockTest","firstStockDenied","signedDenied","signedLimited","parentQuick","quickWrong","lateOccupied","parentOther","parentOtherAmbiguous","parentOtherWrongSize","packReverted","oldEntry","parentVariant","parentBlocked","parentDisabled","parentChanged","existingCart","deniedProduct","secondMissing","backorder","lateRotation","initialLink","hydrating","lateMfa","vanishingLink","lateChallenge","domainRotation","denied","limited","unauthorized","rotation","rotateCleanup","expired","persistentLink","normal","cleanup","occupied","reverted","changed","challenge","mfa"]){
