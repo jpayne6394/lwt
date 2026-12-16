@@ -41,14 +41,26 @@ export function supplierBrowserMode(platform = process.platform): SupplierBrowse
   return platform === "linux" ? "portable" : "managed";
 }
 
+// Let a verified tab stay open only while this launcher has no other jobs.
+// A new job always gets an isolated process after the idle one closes.
+type OnIdle = (dispose: () => void) => (() => void) | undefined;
+const idleSlots = new WeakMap<Browser, OnIdle>();
+export function offerIdleBrowser(browser: Browser, dispose: () => void) {
+  return idleSlots.get(browser)?.(dispose);
+}
+
 /** One browser process at a time, including startup prewarming; callers retain isolated contexts. */
 export function createSerializedSupplierBrowserLauncher(launch: (mode?: SupplierBrowserMode) => Promise<Browser>, queueTimeoutMs = 45_000): (mode?: SupplierBrowserMode) => Promise<Browser> {
   let previous = Promise.resolve();
+  let waiting = 0;
+  let releaseIdle: (() => void) | undefined;
   return async (mode) => {
     let release!: () => void;
     const available = previous;
     const occupied = new Promise<void>((resolve) => { release = resolve; });
     previous = available.then(() => occupied);
+    waiting++;
+    releaseIdle?.();
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([available, new Promise<never>((_, reject) => {
@@ -57,7 +69,7 @@ export function createSerializedSupplierBrowserLauncher(launch: (mode?: Supplier
     } catch (error) {
       release();
       throw startupFailure("queue", error);
-    } finally { clearTimeout(timeout); }
+    } finally { clearTimeout(timeout); waiting--; }
     let browser: Browser;
     try { browser = await launch(mode); }
     catch (error) { release(); throw error; }
@@ -65,8 +77,12 @@ export function createSerializedSupplierBrowserLauncher(launch: (mode?: Supplier
     let closeStarted = false;
     let closeSettled = false;
     // A crashed process must not permanently hold the queue; ordinary close waits for actual cleanup.
-    browser.once("disconnected", () => { if (!closeStarted || closeSettled) release(); });
-    return new Proxy(browser, { get(target, property) {
+    let ownIdle: (() => void) | undefined;
+    browser.once("disconnected", () => {
+      ownIdle?.();
+      if (!closeStarted || closeSettled) release();
+    });
+    const lease = new Proxy(browser, { get(target, property) {
       if (property === "close") return (...args: Parameters<Browser["close"]>) => {
         if (!closing) {
           closeStarted = true;
@@ -80,6 +96,15 @@ export function createSerializedSupplierBrowserLauncher(launch: (mode?: Supplier
       const value = Reflect.get(target, property, target);
       return typeof value === "function" ? value.bind(target) : value;
     } });
+    idleSlots.set(lease, dispose => {
+      if (waiting || releaseIdle || closeStarted || !browser.isConnected()) return;
+      ownIdle = releaseIdle = dispose;
+      return () => {
+        if (ownIdle === dispose) ownIdle = undefined;
+        if (releaseIdle === dispose) releaseIdle = undefined;
+      };
+    });
+    return lease;
   };
 }
 

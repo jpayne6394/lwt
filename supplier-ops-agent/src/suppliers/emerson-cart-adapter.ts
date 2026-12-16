@@ -571,13 +571,19 @@ export type CurrentEmersonCart = "cart_empty_now" | "existing_cart" | "cart_unco
  * screenshot or cart contents. Two separately loaded storefronts must agree.
  * A read never supplies historical proof of a test or a prepared order.
  */
-export async function inspectCurrentEmersonCart(session: BrowserSession, launch = launchSupplierBrowser): Promise<CurrentEmersonCart> {
+export async function inspectCurrentEmersonCart(session: BrowserSession, launch = launchSupplierBrowser,
+  verifiedPage?: Page): Promise<CurrentEmersonCart> {
   let browser: Browser | undefined;
   try {
-    browser = await launch();
-    const context = await browser.newContext({ serviceWorkers:"block", acceptDownloads:false });
-    await session.restore(context);
-    const page = await context.newPage();
+    let page: Page;
+    if (verifiedPage) page = verifiedPage;
+    else {
+      browser = await launch();
+      const fresh = await browser.newContext({ serviceWorkers:"block", acceptDownloads:false });
+      await session.restore(fresh);
+      page = await fresh.newPage();
+    }
+    const context = page.context();
     trackCartReads(page);
     const shop = new URL("/shop", session.storefront ?? ORIGIN);
     assertEmersonCartNavigation(shop.href);

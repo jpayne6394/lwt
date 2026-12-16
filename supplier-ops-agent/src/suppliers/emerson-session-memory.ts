@@ -5,6 +5,7 @@ const shopUrls = origins.map(origin => origin + "/shop");
 
 export interface BrowserSession {
   readonly storefront?: string;
+  current?(): boolean;
   restore(context: BrowserContext): Promise<void>;
   verified(page: Page): Promise<void>;
 }
@@ -48,6 +49,17 @@ export class EmersonSessionMemory {
       .sort((a,b) => b.path.length - a.path.length).map(c => c.name + "=" + c.value).join("; ");
   }
 
+  // Check only names already captured by a verified read. Never adopt a
+  // replacement account or unrelated browser state from an idle tab.
+  async matches(page: Page): Promise<boolean> {
+    const prior = this.#cookies;
+    if (!prior?.length || !prior.every(current)) return false;
+    const actual = (await page.context().cookies(shopUrls)).filter(c => prior.some(p => p.name === c.name));
+    return prior === this.#cookies && actual.length === prior.length && prior.every(p => actual.some(c =>
+      c.name === p.name && c.domain === p.domain && c.path === p.path && c.value === p.value &&
+      !c.partitionKey && c.secure === p.secure && c.httpOnly === p.httpOnly && current(c)));
+  }
+
   reset(header: string) {
     this.#seed = header;
     this.#cookies = undefined;
@@ -59,12 +71,15 @@ export class EmersonSessionMemory {
   // lookup can rotate the sign-in while the cart is waiting in the queue.
   browser(loginHeader?: string): BrowserSession {
     let version = this.#version;
+    let verifiedVersion: number | undefined;
     return {
+      current: () => verifiedVersion === this.#version && this.available,
       restore: async context => {
         version = this.#version;
         await context.addCookies(this.#cookies?.filter(current) ?? emersonSessionCookies(this.#seed ?? ""));
       },
       verified: async page => {
+        verifiedVersion = undefined;
         if (version !== this.#version || !origins.includes(new URL(page.url()).origin)) return;
         const source = loginHeader ? emersonSessionCookies(loginHeader) : this.#cookies ?? emersonSessionCookies(this.#seed ?? "");
         const names = new Set(source.map(c => c.name));
@@ -98,7 +113,7 @@ export class EmersonSessionMemory {
         this.#seed = undefined;
         this.#initialCopies = initial;
         this.#cookies = next;
-        this.#version++;
+        verifiedVersion = ++this.#version;
       },
     };
   }

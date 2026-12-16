@@ -1,5 +1,46 @@
 # Emerson cart readiness · 2026-12-13
 
+## December 16 · Keep the authorized account tab for the next job
+
+**LWT implementation.** Inventory and Orders share the configured supplier adapter. Keep the existing account and single-use Synapse grants. An authenticated read may leave the worker's own page available briefly for the next authorized check, test or preparation on that adapter. Every cart operation must still check access and cart contents again. Do not accept a browser handle from another worker, another supplier, a client or an operator.
+
+**Two separate findings.** The local December 14 change `2aa34271d3a8048bf599df322010e71efdcd57cf` kept one verified tab in an offline test. It branched from `8ad5c16` and was absent from the released `2a13ec2` and the subsequent `caed4e6` draft. A fresh browser can lose tab-only state even after a successful worker check. The recorded live HTTP 403 in receipt 590 came before any login form. A tab handoff cannot resolve that refusal. DY0007 already required verification November 29, before the December 15 explicit account selector. Preserve that selector. The successful desktop Chrome Add used a separate session without a linked worker receipt. See [the dated Synapse evidence](https://github.com/jpayne6394/synapse/blob/d4d44db6212af388c3e675025a344801994dab6e/docs/EMERSON_CART_PREPARATION.md#december-16-evidence-for-the-next-worker-investigation).
+
+**Scope.** Leave an occupied or ambiguous cart alone. Keep staff review in the existing Orders workspace. A person must submit and pay. No supplier retry, live access, schedule, scope or deployment change accompanies this draft.
+
+### What changed in the worker
+
+- [September 12](https://github.com/jpayne6394/lwt/commit/c7fa85ac007d9ceb5433c7db40422f126611753f) restored catalog reads and closed the browser at the end of a read. [September 13](https://github.com/jpayne6394/lwt/commit/d9be02dd9f938c0607c2ab53f85ea3ccc0981bd3) followed protected WooCommerce product links. Neither establishes a native Emerson cart. [November 28](https://github.com/jpayne6394/lwt/commit/34b10c592b76d81d0fc3693b080ec4d228c81b90) resumed the initiating operation on its verified page. A subsequent job could still launch another browser.
+- A successful authenticated shop read now offers a single idle tab to the same configured adapter. The worker pauses page requests while it waits, for up to 60 seconds. A queued browser job takes priority and gets its own isolated browser. An account change, rejected page, expiry, crash, popup or navigation invalidates the handoff. The recipient verifies the existing account marker, session continuity and cart state again. Cart work closes the browser, including failures. No external client, another adapter, or subsequent cart receives a cart tab.
+- The authority remains with the existing LWT organization, connection, active order, exact mapping and single-use grant checks. No new endpoint, deployed configuration, timer or payment permission. A supplier refusal still blocks subsequent work. The account marker alone cannot prove the login name. The configured account selector and matching session scope remain essential.
+
+### Repeat the offline comparison
+
+Use Node 24 and a local test Chromium with `CHROMIUM_BIN` set. From `supplier-ops-agent`, with normal dependencies available, run the following. For the last command, supply the Synapse root at [cd3bca7](https://github.com/jpayne6394/synapse/commit/cd3bca7e0f6f37d2109add572dd62ccb44523f06) and the P3P0 gateway folder at [a086798](https://github.com/jpayne6394/P3P0/commit/a086798321c148339caf9b63150ee264cef8e7d5) with its lockfile SDK version 2026.7.1-2. The fixture checks the source hashes, loads the real dispatcher, parser, webhook SDK and plugin, and connects only to a loopback worker with an in-memory repository. Chromium is offline, with synthetic form controls, product, cart and shipping pages.
+
+```sh
+npm run check
+npm run check:emerson
+npm run check:emerson-dispatch -- /path/to/synapse /path/to/P3P0/gateway
+```
+
+To reproduce the baseline, copy only `scripts/check-emerson-handoff-offline.ts` and `scripts/emerson-dispatch-offline.mjs` to a clean worker at [caed4e6](https://github.com/jpayne6394/lwt/commit/caed4e6a0f90d54811990508e479f7338a34a638). Run the first script with Node, once without arguments and once with `--dispatch` followed by those two directories. A new browser deliberately lacks the first tab's fixture proof. The resulting simulated refusal is a regression signal, not a diagnosis of the historical 403.
+
+| Offline check at 1440 and 390 px | caed4e6 | Patched worker |
+| --- | --- | --- |
+| Verified shop → one-item test | Two tabs, no additions | One tab, one DY0007 300-tablet pack, one removal after exact readback, empty again |
+| Lookup → Synapse → OpenClaw → staged worker | Two tabs, verification required | One tab, one Add, two independent cart summary reads, one exact unit and matching synthetic destination after reload |
+| Initial refusal | Zero edits | Zero edits. Late 403 and 429 also block without retry. |
+| Occupied cart or wrong pack | Lost tab before this check | Zero edits |
+| Duplicate or changed cart line | Lost tab before this check | Unknown outcome after the first Add. No repeat or cleanup of uncertain contents. |
+| READ token used to stage or replay of a claimed grant | HTTP 401 | HTTP 401. One worker call for each legitimate command. |
+
+Candidate results on December 16 were 313 passing unit tests, 22 direct handoff cases, 16 SDK dispatch cases and 188 other browser cases (106 cart, 16 entry, 40 recovery and 26 review-only). Focused TypeScript passed. The full project showed the same 21 diagnostics on both versions. These are isolated tests. They did not run a hosted login, read a real order, write a live cart, approve, submit or pay.
+
+### Which dispatcher owns the cart
+
+[Synapse](https://github.com/jpayne6394/synapse/blob/cd3bca7e0f6f37d2109add572dd62ccb44523f06/src/implementations/lwt/emerson-cart-preparation.ts) stages the reviewed command at `supplier-ops-agent.onrender.com/api/suppliers/cart-stage`. Only the ID and grant go to the [OpenClaw preparation route](https://github.com/jpayne6394/P3P0/blob/a086798321c148339caf9b63150ee264cef8e7d5/gateway/synapse-cart-dispatch.mjs). The [registered handler](https://github.com/jpayne6394/P3P0/blob/a086798321c148339caf9b63150ee264cef8e7d5/gateway/extensions/synapse-orders/index.mjs) redeems it at the same worker's `/api/suppliers/cart-prepare-staged` endpoint. The [existing runtime](https://github.com/jpayne6394/lwt/blob/2a13ec2410fea1d8d2cc7fffa383531e99240351/supplier-ops-agent/src/runtime.ts) selects the same Emerson adapter for both operations. The earlier health evidence identifies Render revision `2a13ec2`. The source path and local receipt do not attest to the currently served gateway build or a live supplier connection.
+
 ## December 15 · Human-only purchase and stock evidence
 
 **Owner decision.** The agent's final step is a verified prepared cart. Only people approve, submit and pay in the supplier interface. No saved card, purchase confirmation or payment action can be delegated. The order contract rejects extra approval and payment fields. An occupied cart is left intact. A missing result never authorizes a repeat.

@@ -12,6 +12,7 @@ import type {
 import { isSupplierAuthIssue, SupplierAdapterError, SupplierLoginPageRefusal } from "./types.ts";
 import { cartPrepareReceipt, type SupplierCartPrepareCommand, type SupplierCartPrepareReceipt } from "./cart-preparation.ts";
 
+import { EmersonVerifiedShop } from "./emerson-verified-shop.ts";
 import { EmersonSessionMemory, emersonSessionCookies, type BrowserSession } from "./emerson-session-memory.ts";
 export { emersonSessionCookies } from "./emerson-session-memory.ts";
 import { classifySignInNotice, observeHeldSignIn, type ObserveSignIn, type SessionNotice } from "./emerson-session-view.ts";
@@ -65,6 +66,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   readonly #catalogUrls: string[];
   readonly #session: EmersonSessionMemory;
   readonly #signedInCatalog: boolean;
+  readonly #shop?: EmersonVerifiedShop;
   readonly #username?: string;
   readonly #password?: string;
   readonly #authenticateSession: EmersonCredentialAuthenticator;
@@ -111,6 +113,21 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     this.#session = new EmersonSessionMemory(cleanString(config.cookieHeader) || undefined);
     this.#username = cleanString(config.username) || undefined;
     this.#password = config.password?.trim() ? config.password : undefined;
+    this.#now = config.nowImpl ?? Date.now;
+    // The existing factory creates a separate adapter per configured account.
+    // Never make the legacy feed, a public read or a different runtime an owner.
+    if (this.#signedInCatalog && supplier.id === "emerson-ecologics" && this.#canAuthenticate()) {
+      this.#shop = new EmersonVerifiedShop({
+        now: this.#now, version: () => this.#session.version, storefront: () => this.#storefront(),
+        refuse: () => this.#rememberRefusal("verification_required"),
+        recheck: async page => {
+          this.#respectRefusal();
+          if (!await createEmersonAccountVerifier(page, supplier.id)() || !await this.#session.matches(page)) {
+            throw new SupplierAdapterError(supplier.id, "login_failed", "Emerson account changed", "existing_session_unverified");
+          }
+        },
+      });
+    }
     this.#authenticateSession = config.authenticateSessionImpl ?? ((input, usePage) =>
       withEmersonLogin(input, this.#launchCartBrowser, async (header, page) => {
         if (!header || /[\r\n]/.test(header) || header.length > 64_000) {
@@ -123,12 +140,11 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
         }
         await usePage?.(header, page);
         return header;
-      }));
-    this.#now = config.nowImpl ?? Date.now;
+      }, this.#shop));
     this.#launchCartBrowser = config.launchCartBrowserImpl ?? launchSupplierBrowser;
     this.#fetch = config.fetchImpl ?? fetch;
     this.#renderCatalog = config.renderCatalogImpl ?? ((url, cookie, supplier, observe, session, verifiedPage) =>
-      readRenderedEmersonCatalog(url, cookie, supplier, this.#launchCartBrowser, observe, session, verifiedPage));
+      readRenderedEmersonCatalog(url, cookie, supplier, this.#launchCartBrowser, observe, session, verifiedPage, this.#shop));
     this.#prepareCart = config.prepareCartImpl ?? (async (command, cookie, verifiedPage) => {
       const { prepareEmersonCart } = await import("./emerson-cart-adapter.ts");
       return prepareEmersonCart(command, cookie, { verifiedPage, launchBrowser: this.#launchCartBrowser, session: this.#cartSession() });
@@ -160,6 +176,10 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     return { ...this.#session.browser(), storefront: this.#storefront() };
   }
 
+  #withShop<T>(run: (page?: import("playwright").Page) => Promise<T>): Promise<T> {
+    return this.#shop ? this.#shop.use(run) : run();
+  }
+
   // The server additionally binds inspection to a fresh, seat-scoped account proof.
   ordersSessionUsable(): boolean {
     return this.#signedInCatalog && this.#canAuthenticate() && this.#session.available
@@ -170,9 +190,18 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     if (this.#accountTail || !this.ordersSessionUsable()) return "cart_unconfirmed";
     return this.#ordered(async () => {
       const { inspectCurrentEmersonCart } = await import("./emerson-cart-adapter.ts");
-      const state = await inspectCurrentEmersonCart(this.#cartSession(),this.#launchCartBrowser);
-      this.#rememberRefusal(state);
-      return state;
+      try {
+        const state = await this.#withShop(page => inspectCurrentEmersonCart(this.#cartSession(),this.#launchCartBrowser,page));
+        this.#rememberRefusal(state);
+        return state;
+      } catch (error) {
+        if (error instanceof SupplierAdapterError) {
+          this.#rememberRefusal(error.kind);
+          if (error.kind === "verification_required") return "challenge_required";
+          if (error.kind === "two_factor_required") return "mfa_required";
+        }
+        return "cart_unconfirmed";
+      }
     });
   }
 
@@ -188,7 +217,8 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
       // The cart reader must close its browser before throwing positive pre-mutation session expiry.
       // Then the existing once-only renewal can launch separately without nesting browser leases.
       const prepare = (cookie: string, page?: import("playwright").Page) => this.#prepareCart(command, cookie, page);
-      const result = await this.#withSessionRenewal(prepare, undefined, prepare);
+      const result = await this.#withSessionRenewal(
+        cookie => this.#withShop(page => prepare(cookie, page)), undefined, prepare);
       if (result.status !== "prepared") this.#rememberRefusal(result.reason);
       return result;
     } catch (error) {
@@ -213,7 +243,9 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     const { testEmersonCart, testSignedInEmersonCart } = await import("./emerson-cart-adapter.ts");
     try {
       const result = await this.#withSessionRenewal(
-        cookie => testEmersonCart(cookie, this.#launchCartBrowser, capture, observe, this.#cartSession()),
+        cookie => this.#withShop(page => page
+          ? testSignedInEmersonCart(page, capture, observe, this.#cartSession())
+          : testEmersonCart(cookie, this.#launchCartBrowser, capture, observe, this.#cartSession())),
         observe,
         (_cookie, page) => testSignedInEmersonCart(page, capture, observe, this.#session.browser()),
       );
@@ -579,6 +611,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   }
 
   #rememberRenewalFailure(error: unknown) {
+    this.#shop?.discard();
     const kind = error instanceof SupplierAdapterError && ["login_failed", "verification_required", "two_factor_required"].includes(error.kind)
       ? error.kind : "login_failed";
     const observedAt = this.#now();
@@ -649,19 +682,27 @@ export async function signInEmersonWithCredentials(input: EmersonLoginInput, lau
 }
 
 async function withEmersonLogin<T>(input: EmersonLoginInput,
-  launchBrowser: typeof launchSupplierBrowser, useVerifiedPage: (header: string, page: import("playwright").Page) => Promise<T>): Promise<T> {
+  launchBrowser: typeof launchSupplierBrowser, useVerifiedPage: (header: string, page: import("playwright").Page) => Promise<T>,
+  shop?: EmersonVerifiedShop): Promise<T> {
   const progress = emersonAuthProgress("saved_login");
   progress("start");
   progress("browser_launch");
   const browser = await launchEmersonBrowser(input.supplierId, launchBrowser).catch(error => { progress("failed"); throw error; });
   let completed = false;
+  let retained = false;
   try {
     const { header, page } = await authenticateEmersonPage(input, browser, progress);
+    const result = await useVerifiedPage(header, page);
+    // The initiating operation may have been a cart. Only a successful
+    // authenticated shop read can mark its page eligible for retention.
+    retained = await shop?.offer(browser,page) ?? false;
     completed = true;
-    return await useVerifiedPage(header, page);
+    return result;
   } finally {
-    progress("browser_close");
-    await browser.close().catch(() => undefined);
+    if (!retained) {
+      progress("browser_close");
+      await browser.close().catch(() => undefined);
+    }
     progress(completed ? "complete" : "failed");
   }
 }
@@ -1313,23 +1354,27 @@ export async function readRenderedEmersonCatalog(
   observe?: ObserveSignIn,
   session?: BrowserSession,
   verifiedPage?: import("playwright").Page,
+  shop?: EmersonVerifiedShop,
 ): Promise<{ responseUrl: string; records: Record<string, unknown>[] }> {
   const progress = emersonAuthProgress("session_probe");
   progress("start");
   assertSafeEmersonUrl(catalogUrl, supplierId);
   // The sign-in owner already holds the single browser lease. A second
   // launch here would queue behind itself and drop tab-scoped session state.
-  if (!verifiedPage) progress("browser_launch");
-  const browser = verifiedPage ? undefined : await launchEmersonBrowser(supplierId, launchBrowser)
+  const held = verifiedPage ? undefined : await shop?.take();
+  if (!verifiedPage && !held) progress("browser_launch");
+  const browser = verifiedPage ? undefined : held?.browser ?? await launchEmersonBrowser(supplierId, launchBrowser)
     .catch(error => { progress("failed"); throw error; });
+  let retained = false;
   let phase: SupplierAuthIssue = "browser_context_failed";
   let page: import("playwright").Page | undefined;
   let failed = false;
   let refusal: SessionNotice | undefined;
   try {
-    if (browser) {
+    if (held) page = held.page;
+    else if (browser) {
       progress("browser_context");
-      const browserContext = await browser.newContext({ serviceWorkers: "block" });
+      const browserContext = await browser.newContext({ serviceWorkers: "block", acceptDownloads: false });
       if (session) await session.restore(browserContext);
       else await browserContext.addCookies(emersonSessionCookies(cookieHeader));
       page = await browserContext.newPage();
@@ -1391,6 +1436,10 @@ export async function readRenderedEmersonCatalog(
       }
       return { responseUrl: catalogPage.url(), records: pack ? [pack] : [] };
     }
+    if (shop && document?.ok() && session?.current?.() && accountUrl === catalogPage.url()) {
+      shop.confirm(catalogPage);
+      if (browser) retained = await shop.offer(browser, catalogPage);
+    }
     return { responseUrl: catalogPage.url(), records };
   } catch (error) {
     failed = true;
@@ -1402,7 +1451,7 @@ export async function readRenderedEmersonCatalog(
     throw new SupplierAdapterError(supplierId, challenge ?? "login_failed", "Emerson account session could not be checked",
       challenge === "two_factor_required" ? "mfa_required" : challenge ? "challenge_required" : phase);
   } finally {
-    if (browser) {
+    if (browser && !retained) {
       progress("browser_close");
       await browser.close().catch(() => undefined);
     }

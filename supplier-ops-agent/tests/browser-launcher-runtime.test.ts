@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import type { Browser } from "playwright";
+import type { Browser, Page } from "playwright";
+import { EmersonVerifiedShop } from "../src/suppliers/emerson-verified-shop.ts";
 import { browserLaunchFailure, createSerializedSupplierBrowserLauncher, prewarmSupplierBrowser, SupplierBrowserLaunchError } from "../src/suppliers/browser-launcher.ts";
 
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -27,6 +28,128 @@ class FakeBrowser extends EventEmitter {
   crash() { this.connected = false; this.emit("disconnected"); }
 }
 const asBrowser = (browser: FakeBrowser) => browser as unknown as Browser;
+
+function shopHarness() {
+  let now = 0;
+  const started: FakeBrowser[] = [];
+  const launch = createSerializedSupplierBrowserLauncher(async () => {
+    const browser = new FakeBrowser(started.length + 1);
+    started.push(browser);
+    return asBrowser(browser);
+  }, 500);
+  let version = 1, refused = 0, changed = false;
+  const shop = new EmersonVerifiedShop({
+    now: () => now, version: () => version, storefront: () => "https://emersonecologics.com/shop",
+    recheck: async () => { if (changed) throw Error("account changed"); },
+    refuse: () => { refused++; },
+  });
+  const context = Object.assign(new EventEmitter(), { pages: (): Page[] => [page] });
+  const frame = {};
+  const page = Object.assign(new EventEmitter(), {
+    context: () => context, isClosed: () => false, mainFrame: () => frame,
+    route: async () => {}, unroute: async () => {},
+    url: () => "https://emersonecologics.com/shop",
+  }) as unknown as Page;
+  const offer = (browser: Browser) => {
+    shop.confirm(page);
+    return shop.offer(browser,page);
+  };
+  return { started, launch, shop, context, page, frame, offer,
+    expire: () => { now = 60_000; }, rotate: () => { version++; },
+    change: () => { changed = true; }, refusals: () => refused };
+}
+
+test("unverified pages cannot be offered and other adapters cannot claim this tab",async () => {
+  const a=shopHarness(), b=shopHarness();
+  const browser=await a.launch();
+  assert.equal(await a.shop.offer(browser,a.page),false);
+  assert.ok(await a.offer(browser));
+  assert.equal(await b.shop.use(async p=>p),undefined);
+  assert.equal(await a.shop.use(async p=>p),a.page);
+  assert.equal(a.started[0].closes,1);
+});
+
+test("a changed account closes the tab without handing control to an edit or a new login",async () => {
+  const a=shopHarness();
+  assert.ok(await a.offer(await a.launch()));
+  a.change();
+  let edits=0;
+  await assert.rejects(a.shop.use(async()=>{edits++}),/account changed/);
+  assert.equal(edits,0);
+  assert.equal(a.started[0].closes,1);
+});
+
+test("a late provider refusal invalidates the offer and reports the hold once",async () => {
+  const a=shopHarness();
+  assert.ok(await a.offer(await a.launch()));
+  const reply={url:()=>a.page.url(),status:()=>403,headers:()=>({})};
+  (a.page as unknown as EventEmitter).emit("response",reply);
+  (a.page as unknown as EventEmitter).emit("response",reply);
+  assert.equal(a.refusals(),1);
+  assert.equal(await a.shop.take(),undefined);
+  assert.equal(a.started[0].closes,1);
+});
+
+test("an already queued browser job prevents an idle Emerson hold", async () => {
+  const { launch, shop, offer, page, started } = shopHarness();
+  const browser = await launch();
+  const waiting = launch();
+  assert.equal(await offer(browser), false);
+  await browser.close();
+  await (await waiting).close();
+  assert.deepEqual(started.map(b => b.closes), [1, 1]);
+});
+
+test("a new supplier job releases a parked Emerson tab immediately and never receives it", async () => {
+  const { launch, shop, offer, page, started } = shopHarness();
+  assert.ok(await offer(await launch()));
+  const next = await launch();
+  assert.deepEqual(started.map(b => b.closes), [1, 0]);
+  assert.equal(await shop.use(async p => p), undefined);
+  await next.close();
+});
+
+test("a cart exclusively consumes a verified tab and releases on failure before the next job", async () => {
+  const { launch, shop, offer, page, started } = shopHarness();
+  assert.ok(await offer(await launch()));
+  let pending!: Promise<Browser>;
+  await assert.rejects(shop.use(async p => {
+    assert.equal(page, p);
+    pending = launch();
+    await flush();
+    assert.deepEqual(started.map(b => b.closes), [0]);
+    assert.equal(await shop.use(async other => other), undefined);
+    throw Error("interrupted");
+  }), /interrupted/);
+  await (await pending).close();
+  assert.deepEqual(started.map(b => b.closes), [1, 1]);
+});
+
+test("old sessions, expired holds and changed pages can never transfer to a cart", async () => {
+  for (const reason of ["age", "version", "popup", "navigation", "crash", "disconnect"]) {
+    const { launch, shop, offer, page, rotate, expire, context, started, frame } = shopHarness();
+    assert.ok(await offer(await launch()));
+    if (reason === "age") expire();
+    if (reason === "popup") context.emit("page");
+    if (reason === "navigation") (page as unknown as EventEmitter).emit("framenavigated", frame);
+    if (reason === "crash") (page as unknown as EventEmitter).emit("crash");
+    if (reason === "disconnect") started[0].crash();
+    if (reason === "version") rotate();
+    assert.equal(await shop.use(async p => p), undefined, reason);
+    assert.equal(started[0].closes, 1, reason);
+    assert.equal(context.listenerCount("page"), 0, reason);
+  }
+});
+
+test("an unrelated origin or page is never parked", async () => {
+  const { launch, shop, offer, page } = shopHarness();
+  const browser = await launch();
+  for (const url of ["https://example.test/shop", "https://www.emersonecologics.com/shop", "https://emersonecologics.com/shop#login", "https://emersonecologics.com/checkout", "https://emersonecologics.com/login"]) {
+    page.url = () => url;
+    assert.equal(await offer(browser), false);
+  }
+  await browser.close();
+});
 
 test("supplier requests never run overlapping Chromium processes and bound methods retain the correct browser", async () => {
   const started: FakeBrowser[] = [];

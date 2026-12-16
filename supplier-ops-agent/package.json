@@ -18,6 +18,8 @@
     "intelligence:shopper-behavior": "node --experimental-strip-types src/intelligence-worker.ts shopper-behavior",
     "capture:emerson": "node --experimental-strip-types scripts/capture-emerson-cookie.ts",
     "capture:supplier": "node --experimental-strip-types scripts/capture-supplier-session.ts",
+    "check:emerson": "node --experimental-strip-types scripts/check-emerson-handoff-offline.ts && node --experimental-strip-types scripts/check-emerson-entry-offline.ts && node --experimental-strip-types scripts/check-emerson-recovery-offline.ts && node --experimental-strip-types scripts/check-emerson-cart-offline.ts && node --experimental-strip-types scripts/check-emerson-review-only.ts",
+    "check:emerson-dispatch": "node --experimental-strip-types scripts/check-emerson-handoff-offline.ts --dispatch",
     "check": "node --test --experimental-strip-types \"tests/**/*.test.ts\""
   },
   "dependencies": {
