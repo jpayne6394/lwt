@@ -186,3 +186,84 @@ test("refusal stays terminal on status, never grants review or starts another lo
     assert.equal(calls,1);
   });
 });
+
+test("independent read of an interrupted test requires the same recent account proof and never replays an Add", async () => {
+  let reads=0, logins=0, changes=0, available=true;
+  await withServer({
+    emersonSessionUsable:()=>available,
+    verifyEmersonAccess:async()=>{logins++;return "account_verified";},
+    inspectCurrentEmersonCart:async()=>{reads++;return "cart_empty_now";},
+    testEmersonCart:async()=>{changes++;return "passed";},
+  },async base=>{
+    const post=(action:string,id=command.commandId,key=token)=>fetch(base+"/api/suppliers/emerson-cart-test",{
+      method:"POST",headers:{authorization:"Bearer "+key,"content-type":"application/json"},body:JSON.stringify({id,action})});
+    const send=async (action:string,id?:string)=>(await post(action,id)).json();
+    for(const key of [read,run,"bad"])assert.equal((await post("read_cart",command.commandId,key)).status,401);
+    assert.equal((await send("read_cart_status")).status,"unrecorded");
+    assert.equal((await send("read_cart")).status,"cart_unconfirmed");
+    assert.equal((await send("status",command.draftId)).status,"unrecorded");
+    assert.deepEqual([reads,logins,changes],[0,0,0]);
+    assert.equal((await send("verify_access")).status,"running");
+    assert.equal((await send("access_status")).status,"account_verified");
+    assert.equal((await send("read_cart",command.draftId)).status,"cart_unconfirmed");
+    assert.equal((await send("read_cart")).status,"running");
+    for(const action of ["read_cart_status","read_cart"]) {
+      const r=await send(action);
+      assert.equal(r.status,"cart_empty_now");
+      assert.ok(Date.parse(r.validUntil)>Date.now() && Date.parse(r.validUntil)<=Date.now()+60_000);
+      assert.deepEqual(Object.keys(r).sort(),["id","status","validUntil"]);
+    }
+    assert.equal((await send("status",command.draftId)).status,"unrecorded");
+    assert.equal((await send("status")).status,"unrecorded");
+    available=false;
+    assert.equal((await send("read_cart_status")).status,"unrecorded");
+    assert.equal((await send("access_status")).status,"unrecorded");
+    assert.deepEqual([reads,logins,changes],[1,1,0]);
+  });
+});
+
+test("current empty evidence expires without any refresh, second inspection or historical result",async ctx=>{
+  let time=Date.now(), reads=0;
+  ctx.mock.method(Date,"now",()=>time);
+  await withServer({emersonSessionUsable:()=>true,verifyEmersonAccess:async()=>"account_verified",
+    inspectCurrentEmersonCart:async()=>{reads++;return "cart_empty_now";}},async base=>{
+    const send=async(action:string)=>(await fetch(base+"/api/suppliers/emerson-cart-test",{
+      method:"POST",headers:{authorization:"Bearer "+token,"content-type":"application/json"},
+      body:JSON.stringify({action,id:command.commandId})})).json();
+    assert.equal((await send("verify_access")).status,"running");
+    assert.equal((await send("access_status")).status,"account_verified");
+    assert.equal((await send("read_cart")).status,"running");
+    assert.equal((await send("read_cart_status")).status,"cart_empty_now");
+    time+=60_000;
+    for(const action of ["read_cart_status","read_cart","status"])assert.equal((await send(action)).status,"unrecorded");
+    assert.equal(reads,1);
+  });
+});
+
+test("an occupied or uncertain observation cannot release interrupted cleanup, change the earlier test, or start a build",async ()=>{
+  for (const state of ["cart_unconfirmed","existing_cart","challenge_required","mfa_required","cart_empty_now"] as const) {
+    let changes=0,reads=0,builds=0;
+    await withServer({
+      emersonSessionUsable:()=>true, verifyEmersonAccess:async()=>"account_verified",
+      inspectCurrentEmersonCart:async()=>{reads++;return state;},
+      testEmersonCart:async()=>{changes++;return "cleanup_unverified";},
+      prepareSupplierCart:async c=>{builds++;return cartPrepareReceipt(c,"blocked","unexpected_existing_cart");}
+    },async base=>{
+      const send=async (action:string)=>(await fetch(base+"/api/suppliers/emerson-cart-test",{
+        method:"POST",headers:{authorization:"Bearer "+token,"content-type":"application/json"},
+        body:JSON.stringify({id:command.commandId,action})})).json();
+      assert.equal((await send("start")).status,"running");
+      assert.equal((await send("status")).status,"cleanup_unverified");
+      assert.equal((await send("verify_access")).status,"running");
+      assert.equal((await send("access_status")).status,"account_verified");
+      assert.equal((await send("read_cart")).status,"running");
+      assert.equal((await send("read_cart_status")).status,state);
+      assert.equal((await send("status")).status,"cleanup_unverified");
+      assert.deepEqual([reads,changes,builds],[1,1,0]);
+      const manual=await (await invoke(base,command)).json();
+      assert.equal(builds,Number(state==="cart_empty_now"));
+      assert.equal(manual.reason,state==="cart_empty_now"?"unexpected_existing_cart":"worker_unavailable");
+      if(state==="cart_empty_now")assert.equal((await send("read_cart_status")).status,"unrecorded");
+    });
+  }
+});

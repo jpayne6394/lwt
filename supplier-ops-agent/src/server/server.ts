@@ -24,14 +24,16 @@ import { readEmersonEntry, projectEmersonEntry, observePublicEmersonLogin, proje
 type CartTestStatus = import("../suppliers/emerson-cart-adapter.ts").CartTestStatus;
 type ObserveSignIn = import("../suppliers/emerson-session-view.ts").ObserveSignIn;
 type SignInObservation = import("../suppliers/emerson-session-view.ts").SignInObservation;
-type CartAction = "start" | "status" | "inspect" | "inspect_status" | "verify_access" | "access_status";
+type CurrentCart = import("../suppliers/emerson-cart-adapter.ts").CurrentEmersonCart;
+type CartAction = "start" | "status" | "inspect" | "inspect_status" | "verify_access" | "access_status" | "read_cart" | "read_cart_status";
 function observationKey(id: string, action: CartAction) {
+  if (action === "read_cart" || action === "read_cart_status") return "current:" + id;
   if (action === "verify_access" || action === "access_status") return "access:" + id;
   return action === "inspect" || action === "inspect_status" ? "inspect:" + id : id;
 }
 type InspectionResult = import("../suppliers/emerson-session-view.ts").SavedEmersonSessionStatus | "auth_required" | "credentials_rejected";
 type CartPhoto = import("../suppliers/emerson-cart-adapter.ts").EmptyCartPhoto;
-type TestCartOnce = (id: string, action: CartAction) => CartTestStatus | InspectionResult | "running" | "busy" | "unrecorded";
+type TestCartOnce = (id: string, action: CartAction) => CartTestStatus | InspectionResult | CurrentCart | "running" | "busy" | "unrecorded";
 
 export type ServerContext = {
   repository: SupplierOpsRepository;
@@ -54,6 +56,8 @@ export type ServerContext = {
     sessionAvailable: boolean; renewalPending: boolean; cooldown: boolean;
   } | null;
   verifyEmersonAccess?: (observe: ObserveSignIn) => Promise<InspectionResult>;
+  emersonSessionUsable?: () => boolean;
+  inspectCurrentEmersonCart?: () => Promise<CurrentCart>;
   inspectEmersonAccount?: (observe: ObserveSignIn) => Promise<InspectionResult>;
   testEmersonCart?: (capture: (photo: CartPhoto) => void, observe: ObserveSignIn) => Promise<CartTestStatus>;
   readEmersonEntry?: typeof readEmersonEntry;
@@ -99,6 +103,7 @@ export function startServer(context: ServerContext, options: StartServerOptions)
     }
     // No eviction: a process may refuse new work, never forget a mutation and replay it.
     if (preparing || cleanupPending || preparations.size >= 1000) return cartPrepareReceipt(command, "blocked", "worker_unavailable");
+    lastEmpty = undefined;
     preparing = true;
     const pending = (async () => {
       let receipt: SupplierCartPrepareReceipt;
@@ -119,22 +124,46 @@ export function startServer(context: ServerContext, options: StartServerOptions)
     return latestPhoto?.id === id ? latestPhoto.photo : undefined;
   };
   const observations = new Map<string, SignInObservation>();
-  const cartTests = new Map<string, CartTestStatus | InspectionResult | "running">();
+  const cartTests = new Map<string, CartTestStatus | InspectionResult | CurrentCart | "running">();
   let cleanupPending = false;
   let nextAccountCheck = 0;
   // A previous request cannot be replayed. Discard its positive proof on expiry or a new check.
   let lastProof: { key: string; until: number } | undefined;
+  let lastEmpty: { key: string; until: number } | undefined;
+  const currentUntil = (id:string) => lastEmpty?.key === "current:" + id && lastProof?.key === "access:" + id
+    ? new Date(Math.min(lastProof.until, lastEmpty.until)).toISOString() : undefined;
+  function proofCurrent(id: string) {
+    return lastProof?.key === "access:" + id && Date.now() < lastProof.until && context.emersonSessionUsable?.() !== false;
+  }
   const testCartOnce: TestCartOnce = (id, action) => {
     const inspecting = action === "inspect" || action === "inspect_status";
     const verifying = action === "verify_access" || action === "access_status";
     const key = observationKey(id, action);
     const previous = cartTests.get(key);
-    if (previous === "account_verified" && verifying && (lastProof?.key !== key || Date.now() >= lastProof.until)) {
+    if (previous === "account_verified" && verifying && !proofCurrent(id)) {
       return "unrecorded";
     }
+    if (previous === "cart_empty_now" && (!proofCurrent(id) || lastEmpty?.key !== key || Date.now() >= lastEmpty.until)) return "unrecorded";
     if (previous) return previous;
-    if (action === "status" || action === "inspect_status" || action === "access_status") return "unrecorded";
+    if (action === "status" || action === "inspect_status" || action === "access_status" || action === "read_cart_status") return "unrecorded";
     if (preparing || cartTests.size >= 1000) return "busy";
+    if (action === "read_cart") {
+      const inspect = context.inspectCurrentEmersonCart;
+      // Same authenticated seat, org, connection version and fresh proof. Never accept a delegated start/status ticket.
+      if (!inspect || !proofCurrent(id) || !context.emersonSessionUsable?.()) return "cart_unconfirmed";
+      preparing = true;
+      cartTests.set(key, "running");
+      void Promise.resolve().then(inspect).catch(() => "cart_unconfirmed" as const).then(result => {
+        const empty = result === "cart_empty_now" && proofCurrent(id);
+        if (empty) {
+          lastEmpty = { key, until: Date.now() + 60_000 };
+          cleanupPending = false;
+        }
+        cartTests.set(key, empty ? "cart_empty_now" : result === "existing_cart" ||
+          result === "mfa_required" || result === "challenge_required" ? result : "cart_unconfirmed");
+      }).finally(() => { preparing = false; });
+      return "running";
+    }
     const observe: ObserveSignIn = value => observations.set(key, value);
     if (inspecting || verifying) {
       // This action is independent of the test and never consumes a staged cart.
@@ -142,8 +171,10 @@ export function startServer(context: ServerContext, options: StartServerOptions)
       const check = verifying ? context.verifyEmersonAccess : context.inspectEmersonAccount;
       if (!check) return "unavailable";
       if (verifying) {
-        if (cleanupPending || Date.now() < nextAccountCheck) return "busy";
+        // A missing cleanup receipt blocks writes, not the account proof needed to inspect it.
+        if (Date.now() < nextAccountCheck) return "busy";
         lastProof = undefined;
+        lastEmpty = undefined;
         nextAccountCheck = Date.now() + 5 * 60_000;
       }
       preparing = true;
@@ -164,6 +195,7 @@ export function startServer(context: ServerContext, options: StartServerOptions)
     }
     if (cleanupPending) return "busy";
     if (!context.testEmersonCart) return "unavailable";
+    lastEmpty = undefined;
     preparing = true;
     cartTests.set(id, "running");
     let photo: CartPhoto | undefined;
@@ -177,7 +209,7 @@ export function startServer(context: ServerContext, options: StartServerOptions)
     return "running";
   };
   const server = createServer((request, response) => {
-    void handleRequest(context, request, response, prepareOnce, observePublicLoginOnce, testCartOnce, readPhoto, key => observations.get(key), cartHandoff);
+    void handleRequest(context, request, response, prepareOnce, observePublicLoginOnce, testCartOnce, readPhoto, key => observations.get(key), cartHandoff, currentUntil);
   });
 
   server.listen(options.port, options.host ?? "0.0.0.0");
@@ -187,7 +219,8 @@ export function startServer(context: ServerContext, options: StartServerOptions)
 async function handleRequest(context: ServerContext, request: IncomingMessage, response: ServerResponse,
   prepareOnce: (command: SupplierCartPrepareCommand) => Promise<SupplierCartPrepareReceipt>,
   observePublicLoginOnce: () => Promise<EmersonPublicLoginObservation | null>, testCartOnce: TestCartOnce, readPhoto: (id: string) => CartPhoto | undefined,
-  readObservation: (key: string) => SignInObservation | undefined, cartHandoff: ReturnType<typeof createEmersonPreparationHandoff>): Promise<void> {
+  readObservation: (key: string) => SignInObservation | undefined, cartHandoff: ReturnType<typeof createEmersonPreparationHandoff>,
+  currentUntil: (id:string) => string | undefined): Promise<void> {
   const url = new URL(request.url ?? "/", "http://localhost");
   if (url.pathname === "/intelligence" || url.pathname.startsWith("/api/intelligence")) {
     const authStatus = intelligenceAuthStatus(request, context);
@@ -321,7 +354,8 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
         if (url.search || !value || Object.keys(value).length !== 2 || typeof value.id !== "string"
           || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(value.id)
           || (value.action !== "start" && value.action !== "status" && value.action !== "inspect" && value.action !== "inspect_status"
-            && value.action !== "verify_access" && value.action !== "access_status")) {
+            && value.action !== "verify_access" && value.action !== "access_status"
+            && value.action !== "read_cart" && value.action !== "read_cart_status")) {
           sendJson(response, 400, {error:"invalid_cart_test"}); return;
         }
         if (delegatedCartTest && !validEmersonCartTestTicket(token, authorization, value.id, value.action)) {
@@ -329,7 +363,9 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
         }
         const status = testCartOnce(value.id, value.action);
         const key = observationKey(value.id, value.action);
-        sendJson(response, status === "running" ? 202 : 200, {id:value.id, status, observation: readObservation(key), photo: status === "passed" ? readPhoto(value.id) : undefined});
+        sendJson(response, status === "running" ? 202 : 200, {id:value.id, status, observation: readObservation(key),
+          validUntil: status === "cart_empty_now" ? currentUntil(value.id) : undefined,
+          photo: status === "passed" ? readPhoto(value.id) : undefined});
       } catch { sendJson(response, 400, {error:"invalid_cart_test"}); }
       return;
     }

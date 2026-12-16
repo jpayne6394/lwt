@@ -9,7 +9,7 @@ const input = { username: "private-account", password: "private-password", suppl
 
 function browserHarness(options: { beforeText?: string; afterText?: string; redirect?: string;
   reply?: { path: string; body?: unknown; status?: number }; challengeFrame?: boolean; checkbox?: boolean; failure?: Error; accountMarker?: boolean;
-  contextFailure?: Error; navigationFailure?: Error; loginHttpStatus?: number; emptyCookies?: boolean; closeFailure?: Error;
+  contextFailure?: Error; navigationFailure?: Error; loginHttpStatus?: number; challengedDocument?: boolean; emptyCookies?: boolean; closeFailure?: Error;
   delayedStorefront?: boolean; currentProfile?: boolean; accountLink?: boolean; signOutLink?: boolean; signedIn?: boolean; stayOnLogin?: boolean;
   semanticLabels?: boolean; legacyFields?: boolean; emailMissing?: boolean; passwordMissing?: boolean; signInMissing?: boolean; profileText?: string;
   failureAt?: "fill_email" | "fill_password" | "press_sign_in"; emailEnabled?: boolean; emailEditable?: boolean;
@@ -136,7 +136,8 @@ function browserHarness(options: { beforeText?: string; afterText?: string; redi
       if (target === "https://emersonecologics.com/login" && settings) assert.deepEqual(settings, {waitUntil:"domcontentloaded", timeout:60_000});
       events.push(`goto:${target}`); url = options.redirect ?? target;
       if (options.navigationFailure) throw options.navigationFailure;
-      if (options.loginHttpStatus) return { status: () => options.loginHttpStatus, ok: () => options.loginHttpStatus! < 400 };
+      if (options.loginHttpStatus) return { status: () => options.loginHttpStatus, ok: () => options.loginHttpStatus! < 400,
+        headerValue: async (name:string) => options.challengedDocument && name==="cf-mitigated" ? "challenge" : null };
     },
     url: () => url,
     locator,
@@ -768,6 +769,12 @@ test("a declined login document cannot receive saved credentials", async () => {
   await assert.rejects(signInEmersonWithCredentials(input, harness.launch),
     (error: unknown) => error instanceof SupplierAdapterError && error.authIssue === "challenge_required");
   assert.deepEqual(harness.events, ["goto:https://emersonecologics.com/login", "browser-closed"]);
+});
+
+test("a challenge-marked document with HTTP 200 and visible fields must never receive credentials",async ()=>{
+  const harness=browserHarness({loginHttpStatus:200,challengedDocument:true});
+  await assert.rejects(signInEmersonWithCredentials(input,harness.launch),{kind:"verification_required"});
+  assert.deepEqual(harness.events,["goto:https://emersonecologics.com/login","browser-closed"]);
 });
 
 test("a verification refusal in a normal HTTP 200 sign-in response stops before any catalog or cart access", async () => {

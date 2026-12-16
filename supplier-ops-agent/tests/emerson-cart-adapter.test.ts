@@ -211,7 +211,7 @@ function providerHarness(options: { shopStatus?: number; passwordPrompt?: boolea
         }
         assert.fail(`unexpected action ${kind}`);
       },
-      evaluate: async (callback: (element: unknown) => string) => callback({ cloneNode: () => ({
+      evaluate: async (callback: (element: unknown) => string) => callback({ closest: () => null, cloneNode: () => ({
         querySelectorAll: () => [], textContent: `Test Recipient ${options.shippingMismatch ? "2" : "1"} Example Street Richmond VA 23220 United States`,
       }) }),
       locator: (selector: string) => {
@@ -244,13 +244,14 @@ function providerHarness(options: { shopStatus?: number; passwordPrompt?: boolea
     return self;
   };
   const page = {
+    on: () => undefined,
     context: () => ({ cookies: async () => [], route: async () => { events.push("guarded-account-page"); } }),
     setDefaultTimeout: () => undefined,
     goto: async (next: string) => {
       if (options.signedInOrigin) assert.equal(new URL(next).origin, options.signedInOrigin);
       url = next; popover = false;
       events.push(`navigate:${route()}`);
-      if (route() === "/shop" && options.shopStatus) return { status: () => options.shopStatus, ok: () => false };
+      if (route() === "/shop" && options.shopStatus) return { status: () => options.shopStatus, ok: () => false, headers: () => ({}) };
       if (route() === "/checkout/shipping" && ++shippingVisits > 1 && options.loseShippingOnReload) selected = false;
     },
     url: () => url,

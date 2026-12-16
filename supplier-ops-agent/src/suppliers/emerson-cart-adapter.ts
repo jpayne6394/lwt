@@ -1,9 +1,9 @@
-import type { Browser, Locator, Page } from "playwright";
+import type { Browser, Locator, Page, Request } from "playwright";
 import type { BrowserSession } from "./emerson-session-memory.ts";
 import { observeHeldSignIn, type ObserveSignIn, type SessionNotice } from "./emerson-session-view.ts";
 import { launchEmersonBrowserRuntime as launchSupplierBrowser } from "./browser-launcher.ts";
 import { cartPrepareReceipt, type SupplierCartPrepareCommand, type SupplierCartPrepareReceipt, type SupplierCartPrepareReason } from "./cart-preparation.ts";
-import { activeEmersonChallenge, DEFAULT_CATALOG_URL, requireEmersonSession, EmersonSessionExpiredError, emersonSessionCookies } from "./emerson-catalog-adapter.ts";
+import { activeEmersonChallenge, createEmersonAccountVerifier, DEFAULT_CATALOG_URL, requireEmersonSession, EmersonSessionExpiredError, emersonSessionCookies } from "./emerson-catalog-adapter.ts";
 import { SupplierAdapterError } from "./types.ts";
 
 const SUPPLIER = "emerson-ecologics";
@@ -16,6 +16,40 @@ class CartStop extends Error {
 }
 const visible = (locator: Locator) => locator.isVisible().catch(() => false);
 
+// A storefront can render its initial zero even when the cart request fails.
+// Observe only the status of first-party cart reads, never their payloads.
+const cartReadChecks = new WeakMap<Page, () => void>();
+function trackCartReads(page: Page) {
+  if (cartReadChecks.has(page)) return;
+  const pending = new Set<Request>();
+  let failure: CartStop | undefined;
+  page.on("request", request => {
+    if (!["fetch", "xhr"].includes(request.resourceType())) return;
+    const url = new URL(request.url());
+    if (/(^|\.)emersonecologics\.com$/i.test(url.hostname) &&
+        /\/(?:carts?|graphql)(?:[./_-]|$)/i.test(url.pathname)) pending.add(request);
+  });
+  page.on("response", response => {
+    if (!pending.has(response.request())) return;
+    if ([403, 429].includes(response.status()) || response.headers()["cf-mitigated"] === "challenge") {
+      failure = new CartStop("verification_required");
+    } else if (!response.ok()) failure ??= new CartStop("cart_not_verified");
+  });
+  page.on("requestfailed", request => {
+    if (pending.delete(request)) failure ??= new CartStop("cart_not_verified");
+  });
+  page.on("requestfinished", request => { pending.delete(request); });
+  cartReadChecks.set(page, () => {
+    if (failure) throw failure;
+    if (pending.size) throw new CartStop("cart_not_verified");
+  });
+}
+
+async function assertCartReady(page: Page, control: Locator) {
+  if (await control.evaluate(element => !!element.closest('[aria-busy="true"]'))) throw new CartStop("cart_not_verified");
+  cartReadChecks.get(page)?.();
+}
+
 async function assertBuildPage(page: Page) {
   assertEmersonCartNavigation(page.url());
   const challenge = await activeEmersonChallenge(page);
@@ -27,7 +61,8 @@ async function navigate(page: Page, href: string) {
   assertEmersonCartNavigation(href);
   const response = await page.goto(href, { waitUntil: "domcontentloaded", timeout: 20_000 });
   // Error documents can contain previously rendered product or cart controls.
-  if (response?.status() === 403 || response?.status() === 429) throw new CartStop("verification_required");
+  if (response?.status() === 403 || response?.status() === 429 ||
+      response?.headers()["cf-mitigated"] === "challenge") throw new CartStop("verification_required");
   if (response?.status() === 401) throw new CartStop("auth_required");
   if (response && !response.ok()) throw new CartStop("cart_not_verified");
   await assertBuildPage(page);
@@ -205,7 +240,7 @@ export async function readEmersonPackStock(page: Page, parent: string, sku: stri
   }
 }
 
-async function checkExactEmersonItem(page: Page, item: SupplierCartPrepareCommand["items"][number], expectedTotal: number) {
+async function checkExactEmersonItem(page: Page, item: SupplierCartPrepareCommand["items"][number], expectedTotal: number, adding=false) {
   const { primary, readCode, pack } = await openExactEmersonProduct(page, item);
   const quantity = primary.getByRole("spinbutton", { name: "Quantity selector", exact: true });
   const field = primary.locator('input[data-testid="aviary-quantity-selector-input"]');
@@ -224,7 +259,18 @@ async function checkExactEmersonItem(page: Page, item: SupplierCartPrepareComman
     .catch(() => { throw new CartStop("cart_not_verified"); });
   const previousTotal = expectedTotal - item.quantity;
   const expectedHeader = page.getByRole("button", { name: new RegExp(`^Cart\\s*\\(${previousTotal}\\)$`) });
-  if (!await visible(expectedHeader)) throw new CartStop("unexpected_existing_cart");
+  // The product document can briefly reset an occupied cart to zero. A
+  // one-unit order often needs no quantity edit, so blur is not a load signal.
+  // Require agreement across renders, then re-read the account and every line
+  // control. This supplements the independent empty drawer and later reload.
+  const productUrl = page.url();
+  for (const delay of adding ? [0,300,300,300] : [0]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve,delay));
+    if (page.url() !== productUrl) throw new CartStop("variant_mismatch");
+    if (!await visible(expectedHeader)) throw new CartStop("unexpected_existing_cart");
+    if (await expectedHeader.getAttribute("aria-busy") === "true") throw new CartStop("cart_not_verified");
+  }
+  if (!await createEmersonAccountVerifier(page,SUPPLIER)()) throw new CartStop("auth_required");
   if (await readCode() !== item.supplierSku) throw new CartStop("variant_mismatch");
   if (Number(await field.inputValue()) !== item.quantity || Number(await quantity.getAttribute("aria-valuenow")) !== item.quantity) {
     throw new CartStop("quantity_unavailable");
@@ -233,11 +279,13 @@ async function checkExactEmersonItem(page: Page, item: SupplierCartPrepareComman
   if (unavailableLabel.test(await primary.innerText({ timeout: 2_000 })) ||
     (await add.getAttribute("aria-disabled")) === "true" || !(await add.isEnabled())) throw new CartStop("quantity_unavailable");
   if (await readCode() !== item.supplierSku || (pack && !await selectedPack(primary, pack))) throw new CartStop("variant_mismatch");
+  if (page.url() !== productUrl || !await visible(expectedHeader)) throw new CartStop("unexpected_existing_cart");
+  await assertCartReady(page, expectedHeader);
   return add;
 }
 
 async function addExactEmersonItem(page: Page, item: SupplierCartPrepareCommand["items"][number], expectedTotal: number, beforeMutation: () => void | Promise<void>) {
-  const add = await checkExactEmersonItem(page, item, expectedTotal);
+  const add = await checkExactEmersonItem(page, item, expectedTotal,true);
   await beforeMutation(); // Timeout after this point cannot safely be retried, even if the response was lost.
   await add.click({ timeout: 10_000, noWaitAfter: true });
   await page.getByRole("button", { name: new RegExp(`^Cart\\s*\\(${expectedTotal}\\)$`) })
@@ -403,6 +451,7 @@ async function holdAccountCheck(page: Page, error: unknown, observe?: ObserveSig
 }
 
 async function openEmersonCartPage(page: Page, cartOnly: boolean, session?: BrowserSession, context = page.context(), origin = new URL(page.url()).origin) {
+  trackCartReads(page);
   await context.route("**/*", async (route) => {
     const request = route.request();
     if (request.isNavigationRequest() && request.frame().parentFrame() === null) {
@@ -420,6 +469,7 @@ async function openEmersonCartPage(page: Page, cartOnly: boolean, session?: Brow
   const response = await page.goto(shop, { waitUntil: "domcontentloaded", timeout: 45_000 });
   if (response?.status() === 403) throw new CartStop("verification_required", "access_denied");
   if (response?.status() === 429) throw new CartStop("verification_required", "too_many_attempts");
+  if (response?.headers()["cf-mitigated"] === "challenge") throw new CartStop("verification_required", "access_denied");
   if (response && !response.ok() && response.status() !== 401) throw new Error("Emerson storefront unavailable");
   assertEmersonCartNavigation(page.url());
   try {
@@ -457,15 +507,68 @@ async function verifyEmptyEmersonCart(page: Page) {
   if (await page.getByRole("button", { name: /^Cart\s*\([1-9][0-9]*\)$/ }).isVisible().catch(() => false))
     throw new CartStop("unexpected_existing_cart");
   if (!await visible(empty)) throw new CartStop("cart_not_verified");
+  await assertCartReady(page, empty);
   if (!await visible(emptyCart)) {
     // A modal drawer may hide the header from assistive technology.
     await page.keyboard.press("Escape");
     await emptyCart.waitFor({ state: "visible", timeout: 2_000 }).catch(() => undefined);
     if (!await visible(emptyCart)) throw new CartStop("cart_not_verified");
   }
+  await assertCartReady(page, emptyCart);
 }
 
 const testItem = { supplierSku: "DY0007", packageHint: "300 tablets", quantity: 1 };
+export type CurrentEmersonCart = "cart_empty_now" | "existing_cart" | "cart_unconfirmed" | "challenge_required" | "mfa_required";
+
+/**
+ * Current state only. No credential renewal, product search, checkout, change,
+ * screenshot or cart contents. Two separately loaded storefronts must agree.
+ * A read never supplies historical proof of a test or a prepared order.
+ */
+export async function inspectCurrentEmersonCart(session: BrowserSession, launch = launchSupplierBrowser): Promise<CurrentEmersonCart> {
+  let browser: Browser | undefined;
+  try {
+    browser = await launch();
+    const context = await browser.newContext({ serviceWorkers:"block", acceptDownloads:false });
+    await session.restore(context);
+    const page = await context.newPage();
+    trackCartReads(page);
+    const shop = new URL("/shop", session.storefront ?? ORIGIN);
+    assertEmersonCartNavigation(shop.href);
+    let uncertain = false;
+    await context.route("**/*", async route => {
+      const request = route.request(), url = new URL(request.url());
+      const portal = url.hostname === "emersonecologics.com" || url.hostname.endsWith(".emersonecologics.com");
+      const read = ["GET","HEAD","OPTIONS"].includes(request.method());
+      const document = request.isNavigationRequest();
+      if (url.protocol !== "https:" || url.username || url.password || url.port ||
+          (document && (request.frame() !== page.mainFrame() || url.href !== shop.href)) ||
+          !read || !emersonCartRequestAllowed(url.href,request.method())) {
+        if (portal || document) uncertain = true;
+        return route.abort("blockedbyclient");
+      }
+      return route.continue();
+    });
+    for (let pass = 0; pass < 2; pass++) {
+      const response = await page.goto(shop.href, { waitUntil:"domcontentloaded", timeout:20_000 });
+      if (response && ([403,429].includes(response.status()) || response.headers()["cf-mitigated"] === "challenge")) return "challenge_required";
+      if (!response || response.status() !== 200 || response.request().redirectedFrom() || page.url() !== shop.href) return "cart_unconfirmed";
+      await requireEmersonSession(page,SUPPLIER,12_000);
+      await verifyEmptyEmersonCart(page);
+      if (uncertain || page.url() !== shop.href || !await createEmersonAccountVerifier(page,SUPPLIER)()
+        || page.url() !== shop.href) return "cart_unconfirmed";
+      await session.verified(page);
+      cartReadChecks.get(page)?.();
+    }
+    return uncertain ? "cart_unconfirmed" : "cart_empty_now";
+  } catch (error) {
+    if (error instanceof EmersonSessionExpiredError) return "cart_unconfirmed";
+    if (error instanceof CartStop && error.reason === "unexpected_existing_cart") return "existing_cart";
+    const kind = error instanceof CartStop ? error.reason : error instanceof SupplierAdapterError ? error.kind : undefined;
+    return kind === "verification_required" ? "challenge_required" : kind === "two_factor_required" ? "mfa_required" : "cart_unconfirmed";
+  } finally { await browser?.close().catch(() => undefined); }
+}
+
 export type CartTestStatus = "passed" | "existing_cart" | "not_added" | "cleanup_unverified"
   | "removed_cart_changed" | "auth_required" | "credentials_rejected" | "login_confirmation_missing"
   | "mfa_required" | "challenge_required" | "unavailable";
@@ -601,6 +704,7 @@ export async function prepareEmersonCart(command: SupplierCartPrepareCommand, co
     const selected = await matchingShippingRadio(page, command.shipping, state);
     if (!selected || !(await selected.isChecked())) throw new CartStop("shipping_mismatch");
     await assertBuildPage(page);
+    cartReadChecks.get(page)?.();
     return { protocolVersion: command.protocolVersion, commandId: command.commandId, draftId: command.draftId,
       fingerprint: command.fingerprint, supplierKey: command.supplierKey, status: "prepared", verifiedAt: new Date().toISOString(),
       items: finalItems, shippingApplied: true, shippingMatches: true, orderSubmitted: false, paymentSubmitted: false };

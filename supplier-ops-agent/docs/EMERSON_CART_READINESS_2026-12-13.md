@@ -1,5 +1,30 @@
 # Emerson cart readiness · 2026-12-13
 
+## December 15 · Refused entry and interrupted one-item check
+
+LWT implementation. The existing ten decisions below still govern Orders. The paired Synapse draft records both workspaces in `docs/EMERSON_CART_PREPARATION.md`. Keep the same supplier worker, account, approvals and portal. Do not switch hosts, route around access checks, import browser state or start an unattended recovery.
+
+1. Inventory editors check a reviewed primary mapping. Orders integration managers investigate a lost controlled test. Only Orders writers can request a saved build.
+2. Establish whether staff can trust the current session and whether a prior test still needs physical inspection.
+3. Inventory uses Recheck with supplier. In Batch supplier orders restore status, confirm account access only after changed conditions, then explicitly check the current cart without adding anything.
+4. Separate a refused document before credentials, an open account approval, verified stock, today's empty or occupied cart, and the historical test.
+5. Keep account proof and session on the worker. No customer fields, contents of an existing cart, page dumps or credentials in the result.
+6. Keep the staff draft and mapping, scoped server routes, original shipping, payment boundary and original test result. Never adopt or clear somebody's cart.
+7. Inventory exceptions remain in Inventory. Return to the original draft after inspection. A current empty cart does not prove a previous test passed.
+8. No login from a status read or cart inspection. Stop after denial. Serialize account jobs. Require fresh account evidence and independent empty reads before resolving an interruption. Never continue automatically to Add.
+9. P3PO carries only existing scoped grants, with no right to perform an account check or approve a cart.
+10. Compare the failed cases to the corrected adapter, including simultaneous requests, long idle intervals, restart, a delayed occupied cart and denied access. Exercise both screen widths against offline supplier responses. Live evidence remains separate.
+
+### Reproduced faults and how to check the change
+
+- The earlier browser queue released its lock before the worker recorded a refusal. Two queued jobs could both reach the portal and an elapsed cooldown could reopen it. With the shared orders account, the worker now records a decision before releasing the next job. A refused session requires a deliberate manager check after the cooldown. The queue and the denial flag are per process. They do not replace the durable scheduler hold or coordinate multiple instances.
+- A one-unit request skipped the quantity edit. At 1440 and 390 pixels a simulated product page initially showed zero, then showed another item after 650 ms. The old worker clicked Add before the update on both screens. The new checks require repeated agreement, the current account, exact package and quantity and no pending or failed cart read. No Add occurred in the same reproduction. Another user can still change the cart at the supplier. Keep the final reload and treat any uncertain write as unresolved.
+- Two empty labels can still be wrong. Both widths reproduced false empty results with a busy header, a busy drawer, a challenge document with status 200, or a failed or refused cart response. All ten now withhold empty proof. Inspecting a current cart requires a fresh account check in the same scope. It never renews credentials and cannot prove what a past request did. An empty result expires in at most 60 seconds and cannot start another operation.
+
+Use Node 24 and a local Chromium binary in an isolated checkout. Set `CHROMIUM_BIN` and run `npm run check` plus `node --experimental-strip-types` on each of `scripts/check-emerson-entry-offline.ts`, `scripts/check-emerson-recovery-offline.ts` and `scripts/check-emerson-cart-offline.ts`. The browser exercises intercept the supplier and require no production settings. A successful simulation cannot establish live access.
+
+Keep the existing sign-in refusal separate. An initial document denied before credentials cannot be fixed by changing cart timing. Do not retry on a health check, deploy to reset the interval, copy cookies or change the supplier origin. A supported account path must be available before any attended live check.
+
 LWT implementation. Baseline adf9c31f65c7f928f8a99604280f4dac593e7090 in the supplier worker. No change to the approved Synapse screens or the gateway contract.
 
 1. LWT Orders staff prepare one reviewed supplier draft. Integration managers can check account readiness and the controlled add/remove test.

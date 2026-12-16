@@ -71,6 +71,34 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   readonly #now: () => number;
   readonly #launchCartBrowser: typeof launchSupplierBrowser;
   #refreshPending?: Promise<void>;
+  // The browser lock alone releases before a job's refusal is recorded. The
+  // account queue includes that decision and never caches commands or results.
+  #accountTail?: Promise<void>;
+  #attending = false;
+  #needsReview = false;
+  async #ordered<T>(run: () => Promise<T>, onDelay?: () => T): Promise<T> {
+    if (!this.#signedInCatalog) return run();
+    const previous = this.#accountTail;
+    const deadline = this.#now() + 45_000;
+    let release!: () => void;
+    const done = new Promise<void>(resolve => { release = resolve; });
+    this.#accountTail = done;
+    try {
+      if (previous) {
+        await previous;
+        // Preserve the original browser queue limit. An expired request may
+        // never start a late login or Add after the caller has stopped waiting.
+        if (this.#now() >= deadline) {
+          if (onDelay) return onDelay();
+          throw new SupplierAdapterError(this.supplier.id,"login_failed","Emerson account busy","browser_launch_failed");
+        }
+      }
+      return await run();
+    } finally {
+      if (this.#accountTail === done) this.#accountTail = undefined;
+      release();
+    }
+  }
   #renewalFailure?: { kind: SupplierAdapterError["kind"]; authIssue: SupplierAuthIssue; retryAt: number; pageStatus?: 403 | 429; observedAt: number };
   readonly #fetch: typeof fetch;
   readonly #renderCatalog: EmersonRenderedCatalogReader;
@@ -132,7 +160,28 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     return { ...this.#session.browser(), storefront: this.#storefront() };
   }
 
+  // The server additionally binds inspection to a fresh, seat-scoped account proof.
+  ordersSessionUsable(): boolean {
+    return this.#signedInCatalog && this.#canAuthenticate() && this.#session.available
+      && !this.#needsReview && !this.#refreshPending && !this.#attending && !this.#renewalFailure;
+  }
+
+  async inspectOrdersCart(): Promise<import("./emerson-cart-adapter.ts").CurrentEmersonCart> {
+    if (this.#accountTail || !this.ordersSessionUsable()) return "cart_unconfirmed";
+    return this.#ordered(async () => {
+      const { inspectCurrentEmersonCart } = await import("./emerson-cart-adapter.ts");
+      const state = await inspectCurrentEmersonCart(this.#cartSession(),this.#launchCartBrowser);
+      this.#rememberRefusal(state);
+      return state;
+    });
+  }
+
   async prepareCart(command: SupplierCartPrepareCommand): Promise<SupplierCartPrepareReceipt> {
+    if (this.#attending) return cartPrepareReceipt(command, "blocked", "worker_unavailable");
+    return this.#ordered(() => this.#prepareOrdered(command), () => cartPrepareReceipt(command,"blocked","worker_unavailable"));
+  }
+
+  async #prepareOrdered(command: SupplierCartPrepareCommand): Promise<SupplierCartPrepareReceipt> {
     if (command.supplierKey !== this.supplier.id) return cartPrepareReceipt(command, "blocked", "unsupported_supplier");
     if (!this.#session.available && !this.#canAuthenticate()) return cartPrepareReceipt(command, "blocked", "auth_required");
     try {
@@ -140,7 +189,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
       // Then the existing once-only renewal can launch separately without nesting browser leases.
       const prepare = (cookie: string, page?: import("playwright").Page) => this.#prepareCart(command, cookie, page);
       const result = await this.#withSessionRenewal(prepare, undefined, prepare);
-      if (result.status === "blocked") this.#rememberRefusal(result.reason);
+      if (result.status !== "prepared") this.#rememberRefusal(result.reason);
       return result;
     } catch (error) {
       if (error instanceof SupplierAdapterError) {
@@ -155,6 +204,11 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   }
 
   async testCart(capture?: import("./emerson-cart-adapter.ts").CaptureCartPhoto, observe?: ObserveSignIn): Promise<import("./emerson-cart-adapter.ts").CartTestStatus> {
+    if (this.#attending) return "unavailable";
+    return this.#ordered(() => this.#testOrdered(capture, observe), () => "unavailable" as const);
+  }
+
+  async #testOrdered(capture?: import("./emerson-cart-adapter.ts").CaptureCartPhoto, observe?: ObserveSignIn): Promise<import("./emerson-cart-adapter.ts").CartTestStatus> {
     if (!this.#session.available && !this.#canAuthenticate()) return "auth_required";
     const { testEmersonCart, testSignedInEmersonCart } = await import("./emerson-cart-adapter.ts");
     try {
@@ -167,7 +221,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
       return result;
     } catch (error) {
       if (error instanceof EmersonSessionExpiredError) return "auth_required";
-      if (error instanceof SupplierAdapterError && (!this.#renewalFailure || this.#renewalFailure.retryAt <= this.#now())) this.#rememberRenewalFailure(error);
+      if (error instanceof SupplierAdapterError && !this.#needsReview && (!this.#renewalFailure || this.#renewalFailure.retryAt <= this.#now())) this.#rememberRenewalFailure(error);
       const issue = authenticationIssue(error, "supplier_page_unavailable");
       if (issue === "mfa_required" || issue === "challenge_required" || issue === "credentials_rejected" || issue === "login_confirmation_missing") return issue;
       return issue === "login_form_unavailable" ? "auth_required" : "unavailable";
@@ -197,13 +251,18 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   }
 
   async inspectSavedSession(observe?: ObserveSignIn): Promise<import("./emerson-session-view.ts").SavedEmersonSessionStatus> {
+    if (this.#accountTail) return "unavailable";
+    return this.#ordered(() => this.#inspectStored(observe));
+  }
+
+  async #inspectStored(observe?: ObserveSignIn): Promise<import("./emerson-session-view.ts").SavedEmersonSessionStatus> {
     // Inspection is read-only. Never probe the previous session mid-renewal.
     if (this.#refreshPending) return "unavailable";
     // Surface a recent inventory refusal in Orders without probing an absent session.
     if (this.#heldLoginPage(observe)) return "challenge_required";
-    if (!this.#session.available) return "saved_session_missing";
     try {
       this.#respectRefusal();
+      if (!this.#session.available) return "saved_session_missing";
       const session = this.#session.header(this.#catalogUrls[0]);
       // Use the inventory account check directly. Inspecting a stored session
       // must never enter the password-renewal or cart-preparation paths.
@@ -222,15 +281,44 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   /** Staff-initiated account proof on the shared orders adapter. No product, Add or shipping input. */
   async verifyOrdersAccess(observe: ObserveSignIn) {
     if (!this.#signedInCatalog || !this.#canAuthenticate()) return "auth_required" as const;
-    const result = await this.verifyAuthentication(observe);
-    if (result.status === "connected" && this.#session.available) return "account_verified" as const;
-    if (result.status === "verification_required") return "challenge_required" as const;
-    if (result.status === "two_factor_required") return "mfa_required" as const;
-    if (result.authIssue === "credentials_rejected") return "credentials_rejected" as const;
-    return "unavailable" as const;
+    if (this.#accountTail) return "unavailable" as const;
+    return this.#ordered(async () => {
+      // Only this explicit staff operation may recheck a previously denied
+      // orders account. Never turn a timer, inspection or health read into consent.
+      this.#attending = true;
+      const held = this.#needsReview ? this.#renewalFailure : undefined;
+      if (held && held.retryAt <= this.#now()) {
+        this.#needsReview = false;
+        this.#renewalFailure = undefined;
+      }
+      let confirmed = false;
+      try {
+        const result = await this.#checkAuthentication(observe);
+        if (result.status === "connected" && this.#session.available) {
+          confirmed = true;
+          this.#renewalFailure = undefined;
+          return "account_verified" as const;
+        }
+        if (result.status === "verification_required") return "challenge_required" as const;
+        if (result.status === "two_factor_required") return "mfa_required" as const;
+        if (result.authIssue === "credentials_rejected") return "credentials_rejected" as const;
+        return "unavailable" as const;
+      } finally {
+        if (held && !confirmed) {
+          this.#needsReview = true;
+          this.#renewalFailure ??= held;
+        }
+        this.#attending = false;
+      }
+    });
   }
 
   async verifyAuthentication(observe?: ObserveSignIn): Promise<SupplierConnectionCheck> {
+    if (this.#attending) return this.#check("login_failed", "Staff account check in progress");
+    return this.#ordered(() => this.#checkAuthentication(observe), () => this.#check("login_failed","Emerson account busy"));
+  }
+
+  async #checkAuthentication(observe?: ObserveSignIn): Promise<SupplierConnectionCheck> {
     const progress = emersonAuthProgress("authentication");
     progress("start");
     if (!this.#session.available && !this.#canAuthenticate()) {
@@ -238,7 +326,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
       return this.#check("not_configured", "Emerson account session is not configured.", "session_not_configured");
     }
     try {
-      await this.#signedInRead(this.#catalogUrls[0], observe);
+      await this.#readOrdered(this.#catalogUrls[0], observe);
       progress("complete");
       return this.#check("connected", "Emerson account-only marker verified.");
     } catch (error) {
@@ -344,6 +432,11 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   }
 
   async #signedInRead(url: string, observe?: ObserveSignIn) {
+    if (this.#attending) throw new SupplierAdapterError(this.supplier.id, "verification_required", "Staff account check in progress", "challenge_required");
+    return this.#ordered(() => this.#readOrdered(url, observe));
+  }
+
+  async #readOrdered(url: string, observe?: ObserveSignIn) {
     const read = (header: string, page?: import("playwright").Page) =>
       this.#renderCatalog(url, header, this.supplier.id, observe, this.#session.browser(), page);
     return this.#withSessionRenewal(read, observe, read);
@@ -471,7 +564,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
 
   #heldLoginPage(observe?: ObserveSignIn) {
     const stop = this.#renewalFailure;
-    if (!stop?.pageStatus || stop.retryAt <= this.#now()) return;
+    if (!stop?.pageStatus || (!this.#needsReview && stop.retryAt <= this.#now())) return;
     const time = new Date(stop.observedAt).toISOString();
     observe?.({ notice: stop.pageStatus === 403 ? "access_denied" : "too_many_attempts",
       observedAt: time, expiresAt: time, open: false });
@@ -480,7 +573,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
 
   #respectRefusal() {
     const stop = this.#renewalFailure;
-    if (stop && stop.retryAt > this.#now() && ["challenge_required","mfa_required"].includes(stop.authIssue)) {
+    if (stop && (this.#needsReview || (stop.retryAt > this.#now() && ["challenge_required","mfa_required"].includes(stop.authIssue)))) {
       throw new SupplierAdapterError(this.supplier.id, stop.kind, "Emerson verification required", stop.authIssue);
     }
   }
@@ -492,6 +585,8 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     this.#renewalFailure = { kind, authIssue: authenticationIssue(error, "login_confirmation_missing"),
       observedAt, retryAt: observedAt + 5 * 60_000,
       pageStatus: error instanceof SupplierLoginPageRefusal ? error.status : undefined };
+    if (this.#signedInCatalog && (kind === "verification_required" || kind === "two_factor_required"
+        || this.#renewalFailure.authIssue === "credentials_rejected")) this.#needsReview = true;
   }
 
   #check(status: SupplierConnectionCheck["status"], message: string, authIssue?: SupplierAuthIssue): SupplierConnectionCheck {
@@ -606,6 +701,10 @@ async function authenticateEmersonPage(input: EmersonLoginInput,
         if (status === 403) visibleNotice = "access_denied";
         if (status === 429) visibleNotice = "too_many_attempts";
         if (status === 403 || status === 429) throw new SupplierLoginPageRefusal(input.supplierId, status);
+        if (await response.headerValue?.("cf-mitigated") === "challenge") {
+          visibleNotice = "access_denied";
+          throw new SupplierAdapterError(input.supplierId,"verification_required","Verification before the sign-in form","challenge_required");
+        }
         if (status === 401) throw new SupplierAdapterError(input.supplierId, "verification_required", "Supplier declined the sign-in page", "challenge_required");
         if (!response.ok()) throw new SupplierAdapterError(input.supplierId, "login_failed", "Supplier login page unavailable", "supplier_page_unavailable");
       }
@@ -1107,7 +1206,7 @@ export function emersonLoginPageErrorCategory(text: string): "none" | "credentia
 export function emersonChallengeCode(text: string, visibleChallenge = false): "two_factor_required" | "verification_required" | null {
   if (/\b(two.factor|2fa|mfa|verification code|authenticator code|one.time (?:code|passcode))\b/i.test(text)) return "two_factor_required";
   if (/access (?:has been )?(?:denied|blocked)|too many (?:requests|attempts)|rate limit(?:ed| exceeded)|account (?:is |has been )?(?:temporarily )?(?:locked|suspended)/i.test(text)) return "verification_required";
-  if (visibleChallenge || /complete (?:the )?captcha|captcha (?:challenge|required)|verify (?:that )?you are human|i.m not a robot|unusual traffic/i.test(text)) return "verification_required";
+  if (visibleChallenge || /complete (?:the )?captcha|captcha (?:challenge|required)|verify (?:that )?you(?: are|'re) human|i.m not a robot|unusual traffic|performing security verification|checking your browser|enable javascript and cookies to continue/i.test(text)) return "verification_required";
   return null;
 }
 
@@ -1244,7 +1343,7 @@ export async function readRenderedEmersonCatalog(
     progress("page_navigation");
     const document = await catalogPage.goto(catalogUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
     assertSafeEmersonUrl(catalogPage.url(), supplierId);
-    if (document && [403, 429].includes(document.status())) {
+    if (document && ([403, 429].includes(document.status()) || await document.headerValue?.("cf-mitigated") === "challenge")) {
       refusal = document.status() === 429 ? "too_many_attempts" : "access_denied";
       throw new SupplierAdapterError(supplierId, "verification_required", "Emerson declined the account check", "challenge_required");
     }
