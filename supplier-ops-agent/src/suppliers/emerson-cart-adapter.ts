@@ -284,7 +284,12 @@ async function checkExactEmersonItem(page: Page, item: SupplierCartPrepareComman
     if (delay) await new Promise(resolve => setTimeout(resolve,delay));
     if (page.url() !== productUrl) throw new CartStop("variant_mismatch");
     if (!await visible(expectedHeader)) throw new CartStop("unexpected_existing_cart");
-    if (await expectedHeader.getAttribute("aria-busy") === "true") throw new CartStop("cart_not_verified");
+    // A late cart render may change the count after isVisible. Inspect the
+    // current matches without waiting for the old count to come back.
+    const state = await expectedHeader.evaluateAll(nodes =>
+      nodes.length !== 1 ? "changed" : nodes[0].closest('[aria-busy="true"]') ? "busy" : "ready");
+    if (state === "changed") throw new CartStop("unexpected_existing_cart");
+    if (state !== "ready") throw new CartStop("cart_not_verified");
   }
   if (!await createEmersonAccountVerifier(page,SUPPLIER)()) throw new CartStop("auth_required");
   if (await readCode() !== item.supplierSku) throw new CartStop("variant_mismatch");

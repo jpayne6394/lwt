@@ -115,7 +115,9 @@ async function launchBrowserProcess(mode = supplierBrowserMode()): Promise<Brows
     const { chromium: playwrightChromium } = await import("playwright");
     if (mode === "managed") {
       stage = "launch";
-      return await playwrightChromium.launch({ headless: true, timeout: 45_000 });
+      // Match the full managed browser installed at build time. No alternate
+      // executable, identity changes or automatic fallback on refusal.
+      return await playwrightChromium.launch({ channel: "chromium", headless: true, timeout: 45_000 });
     }
     stage = "load_portable";
     const { default: portableChromium } = await import("@sparticuz/chromium");

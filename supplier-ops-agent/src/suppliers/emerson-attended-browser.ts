@@ -1,4 +1,5 @@
 import type { Browser, Page, Route } from "playwright";
+import { classifyEmersonCartRequest } from "./emerson-cart-policy.ts";
 import { EMERSON_SIGN_IN } from "./emerson-public-login-observer.ts";
 
 export const attendedViewport = { width: 960, height: 640 };
@@ -11,12 +12,20 @@ export type BrowserInput =
   | { kind: "key"; key: typeof attendedBrowserKeys[number] }
   | { kind: "text"; text: string };
 export type BrowserRequest = { id: string; action: "open"; viewport: "wide" | "compact" }
-  | { id: string; action: "view" | "handoff" | "close" }
+  | { id: string; action: "view" | "handoff" | "close" | "saved" | "recheck" }
   | { id: string; action: "input"; input: BrowserInput };
-export type BrowserStatus = "operator" | "handed_off" | "closed" | "blocked" | "busy" | "unavailable"
-  | "sign_in_incomplete" | "account_mismatch";
+type EntryStop = "entry_denied" | "entry_challenge" | "entry_rate_limited" | "unexpected_location" | "entry_unavailable";
+export type BrowserStatus = EntryStop | "recheck_available" | "inventory_ready" | "configuration_mismatch" | "identity_unconfirmed" | "operator" | "handed_off" | "closed" | "blocked" | "busy" | "unavailable"
+  | "sign_in_incomplete" | "account_mismatch" | "unsupported_sign_in";
 export type BrowserReply = { status: BrowserStatus; frame?: string; inputAllowed?: boolean; width?: number; height?: number };
-type Confirm = (browser: Browser, page: Page) => Promise<"handed_off" | "sign_in_incomplete" | "account_mismatch" | "blocked" | "unavailable">;
+// Private callback, never part of the browser request. There is no input or frame
+// channel for the saved-login operation, including while a view is reconnecting.
+export type PrivateSignIn = {
+  denied: () => Promise<boolean>;
+  allowSubmit: (matches: (email: string, password: string) => boolean) => void;
+};
+type SavedLogin = (browser: Browser, page: Page, gate: PrivateSignIn) => Promise<"signed_in" | "blocked" | "sign_in_incomplete" | "unavailable">;
+type Confirm = (browser: Browser, page: Page) => Promise<"handed_off" | "identity_unconfirmed" | "sign_in_incomplete" | "account_mismatch" | "blocked" | "unavailable">;
 
 const origin = new URL(EMERSON_SIGN_IN).origin;
 const operatorPaths = new Set(["/login", "/login/", "/", "/shop", "/shop/"]);
@@ -31,7 +40,7 @@ export function parseAttendedBrowserRequest(value: unknown): BrowserRequest | un
   const { id, action, input } = value;
   if (action === "open" && Object.keys(value).length === 3 && (value.viewport === "wide" || value.viewport === "compact"))
     return { id, action, viewport: value.viewport };
-  if (Object.keys(value).length === 2 && (action === "view" || action === "handoff" || action === "close")) return { id, action };
+  if (Object.keys(value).length === 2 && (action === "view" || action === "handoff" || action === "close" || action === "saved" || action === "recheck")) return { id, action };
   if (action !== "input" || Object.keys(value).length !== 3 || !isRecord(input)) return;
   const count = Object.keys(input).length;
   if (input.kind === "click" && count === 3 && typeof input.x === "number" && typeof input.y === "number" &&
@@ -51,7 +60,7 @@ type BrowserInputKey = typeof attendedBrowserKeys[number];
 
 type OperatorSession = {
   id: string; browser: Browser; page: Page; viewport: typeof attendedViewport; expired: boolean; refused: boolean;
-  cleanup: () => Promise<void>;
+  entryStop?: EntryStop; privateLogin: boolean; unsupported: boolean; checking: boolean; cleanup: () => Promise<void>;
 };
 
 export class EmersonAttendedBrowser {
@@ -77,7 +86,9 @@ export class EmersonAttendedBrowser {
     this.#durationMs = durationMs;
   }
 
-  async handle(request: BrowserRequest): Promise<BrowserReply> {
+  async handle(request: BrowserRequest, login?: SavedLogin): Promise<BrowserReply> {
+    if (request.action === "recheck") return { status: "closed" };
+    if (request.action === "saved") return login ? this.#open(request.id, attendedViewport, login) : { status: "unavailable" };
     if (request.action === "open") return this.#open(request.id, request.viewport === "compact" ? compactViewport : attendedViewport);
     if (this.#opening === request.id) return { status: "busy" };
     const session = this.#session;
@@ -86,16 +97,10 @@ export class EmersonAttendedBrowser {
     this.#busy = true;
     try {
       if (request.action === "close") { await this.#close(session); return { status: "closed" }; }
-      if (await this.#denied(session)) { await this.#close(session); return { status: "blocked" }; }
+      if (await this.#denied(session)) return this.#stop(session);
       if (request.action === "handoff") {
         if (loginPath(new URL(session.page.url()))) return { status: "sign_in_incomplete" };
-        // Remove operator input before making the same page available to the job runner.
-        await session.cleanup();
-        await session.page.setViewportSize(attendedViewport);
-        const status = await this.#confirm(session.browser, session.page);
-        if (status === "handed_off") { this.#session = undefined; this.#release(); }
-        else await this.#close(session);
-        return { status };
+        return await this.#handoff(session);
       }
       if (request.action === "input" && loginPath(new URL(session.page.url()))) {
         const { input } = request;
@@ -114,7 +119,30 @@ export class EmersonAttendedBrowser {
     } finally { this.#busy = false; }
   }
 
-  async #open(id: string, viewport: typeof attendedViewport): Promise<BrowserReply> {
+  async #handoff(session: OperatorSession): Promise<BrowserReply> {
+    if (this.#session !== session || session.expired || session.refused || session.entryStop) {
+      await this.#close(session);
+      return { status: "blocked" };
+    }
+    // The same account and storefront verification is mandatory for either entry.
+    session.checking = true;
+    if (!session.privateLogin) await session.cleanup();
+    await session.page.setViewportSize(attendedViewport);
+    const status = await this.#confirm(session.browser, session.page);
+    if (session.privateLogin && (session.refused || session.expired || session.unsupported || this.#session !== session)) {
+      await this.#close(session);
+      return { status: session.refused ? "blocked" : session.unsupported ? "unsupported_sign_in" : "unavailable" };
+    }
+    if (status === "handed_off") {
+      if (session.privateLogin) await session.cleanup();
+      this.#session = undefined;
+      this.#release();
+    }
+    else await this.#close(session);
+    return { status };
+  }
+
+  async #open(id: string, viewport: typeof attendedViewport, login?: SavedLogin): Promise<BrowserReply> {
     if (this.#opening || this.#busy || this.#session || !this.#reserve()) return { status: "busy" };
     this.#opening = id;
     let browser: Browser | undefined;
@@ -123,23 +151,98 @@ export class EmersonAttendedBrowser {
       const context = await browser.newContext({ viewport, serviceWorkers: "block", acceptDownloads: false });
       const page = await context.newPage();
       await page.setViewportSize(viewport);
-      const guard = (route: Route) => {
+      let grant: Parameters<PrivateSignIn["allowSubmit"]>[0] | undefined;
+      let armed = false, consumed = false;
+      const guard = async (route: Route) => {
         const request = route.request(), url = new URL(request.url());
-        if (request.isNavigationRequest() && request.frame() === page.mainFrame() &&
-          (url.origin !== origin || !operatorPaths.has(url.pathname))) return route.abort("blockedbyclient");
-        return route.fallback();
+        const stop = () => {
+          if (login && !session.refused && !session.expired) session.unsupported = true;
+          return route.abort("blockedbyclient");
+        };
+        if (session.expired || session.refused || session.unsupported || session.entryStop) return stop();
+        // The published login screen includes an optional third-party chat
+        // launcher. Block its child document locally without treating that
+        // block as an account refusal. Never allow the widget, main-frame
+        // redirects, challenge frames, credentials or writes through here.
+        if (login && request.method() === "GET" && request.isNavigationRequest() &&
+            request.frame().parentFrame() === page.mainFrame() && !request.redirectedFrom() &&
+            url.origin === "https://static.ada.support" && !url.username && !url.password &&
+            /^\/messaging\/[a-f0-9]{24}\/sdk\/button\.html$/.test(url.pathname) &&
+            [...url.searchParams.keys()].every(key => ["ada_handle","ada_cluster","ada-instance-id"].includes(key))) {
+          return route.abort("blockedbyclient");
+        }
+        if (request.isNavigationRequest() && (request.frame() === page.mainFrame() || login) &&
+            (request.frame() !== page.mainFrame() || url.origin !== origin ||
+             !(operatorPaths.has(url.pathname) || (session.checking && url.pathname === "/account/security")))) {
+          if (!login) session.entryStop ??= "unexpected_location";
+          return stop();
+        }
+        if (!login) return route.fallback();
+        const method = request.method();
+        const body = request.postData() ?? "";
+        if (url.origin !== origin || url.searchParams.has("password") || url.searchParams.has("email")) return stop();
+        if (method !== "POST" && classifyEmersonCartRequest(request.url(), method, body) === "read") return route.fallback();
+        if (method !== "POST" || request.frame() !== page.mainFrame() ||
+            !/^application\/json(?:;|$)/i.test(request.headers()["content-type"] ?? "")) return stop();
+        // Only one form activation can permit a credential submission. The
+        // form contract is fixture-tested only. A different wire shape stops.
+        if (request.url() === EMERSON_SIGN_IN) {
+          const matches = grant;
+          grant = undefined;
+          if (session.checking || consumed || !matches || page.url() !== EMERSON_SIGN_IN || body.length > 8192) return stop();
+          try {
+            const data = JSON.parse(body);
+            if (!data || typeof data.email !== "string" || typeof data.password !== "string" ||
+                Object.keys(data).length !== 2 || !matches(data.email, data.password) ||
+                body !== JSON.stringify(data)) return stop();
+          } catch { return stop(); }
+          consumed = true;
+        } else if (classifyEmersonCartRequest(request.url(), method, body) !== "read") return stop();
+        // Never forward a sign-in body through a redirect or retry a failed POST.
+        try {
+          const response = await route.fetch({ maxRedirects: 0, maxRetries: 0, timeout: 20_000 });
+          try {
+            if (response.status() >= 300 && response.status() < 400) return stop();
+            await route.fulfill({ response });
+          } finally { await response.dispose(); }
+        } catch {
+          // Transport errors are inconclusive, never evidence of a supplier denial.
+          session.expired = true;
+          return route.abort("blockedbyclient").catch(() => undefined);
+        }
       };
+      let initialDocument = true;
       const onResponse = (response: import("playwright").Response) => {
-        if (new URL(response.url()).origin === origin && response.request().isNavigationRequest() &&
-          ([403, 429].includes(response.status()) || response.headers()["cf-mitigated"] === "challenge"))
+        const request = response.request();
+        if (new URL(response.url()).origin !== origin ||
+          !(request.isNavigationRequest() || request.method() === "POST")) return;
+        // A status code alone cannot identify the party or rule that refused access.
+        // Never return headers, paths, page text, or error bodies to the caller.
+        const code = response.status();
+        const cause = response.headers()["cf-mitigated"] === "challenge" ? "entry_challenge"
+          : code === 403 ? "entry_denied" : code === 429 ? "entry_rate_limited" : undefined;
+        const mainDocument = request.isNavigationRequest() && request.frame() === page.mainFrame();
+        // One sign-in navigation may include redirects before any page
+        // renders. A redirect response itself did not display the form.
+        const firstLogin = initialDocument && mainDocument && request.method() === "GET" &&
+          loginPath(new URL(response.url()));
+        if (mainDocument && ![301,302,303,307,308].includes(code)) initialDocument = false;
+        // A later failed form POST or iframe can stop the browser, but does
+        // not prove that access was denied before the form appeared.
+        if (cause) {
           session.refused = true;
+          if (firstLogin) session.entryStop ??= cause;
+        } else if (mainDocument && code >= 400) {
+          if (code === 401) session.refused = true;
+          else session.entryStop ??= "entry_unavailable";
+        }
       };
       const cleanup = async () => {
         clearTimeout(timer);
         page.off("response", onResponse);
-        await page.unroute("**/*", guard).catch(() => undefined);
+        await (login ? context : page).unroute("**/*", guard).catch(() => undefined);
       };
-      const session = { id, browser, page, viewport, refused: false, expired: false, cleanup };
+      const session: OperatorSession = { id, browser, page, viewport, refused: false, expired: false, privateLogin: !!login, unsupported: false, checking: false, cleanup };
       const timer = setTimeout(() => {
         session.expired = true;
         void this.#close(session);
@@ -148,30 +251,64 @@ export class EmersonAttendedBrowser {
       this.#session = session;
       page.on("response", onResponse);
       context.on("page", opened => { if (opened !== page) void opened.close().catch(() => undefined); });
-      await page.route("**/*", guard);
-      await page.goto(EMERSON_SIGN_IN, { waitUntil: "domcontentloaded", timeout: 25_000 });
+      if (login) await context.routeWebSocket?.("**/*", socket => { void socket.close(); });
+      await (login ? context : page).route("**/*", guard);
+      if (login) {
+        // #opening stays set through the full attempt. Never show this tab, even
+        // after a rejected password, and never fall back to manual input.
+        const result = await login(browser, page, {
+          denied: () => this.#denied(session),
+          allowSubmit: matches => {
+            if (armed || session.expired || session.refused) throw Error("Sign-in stopped");
+            armed = true;
+            grant = matches;
+          },
+        });
+        grant = undefined;
+        if (result !== "signed_in" || !consumed || await this.#denied(session)) {
+          await this.#close(session);
+          return { status: session.entryStop ?? (session.refused ? "blocked" : session.unsupported ? "unsupported_sign_in"
+            : session.expired ? "unavailable" : result === "signed_in" ? "blocked" : result) };
+        }
+        return await this.#handoff(session);
+      }
+      const first = await page.goto(EMERSON_SIGN_IN, { waitUntil: "domcontentloaded", timeout: 25_000 });
+      if (!first?.ok() && !session.refused) session.entryStop ??= "entry_unavailable";
       return await this.#frame(session);
     } catch {
+      if (this.#session?.id === id && this.#session.entryStop) return await this.#stop(this.#session);
       if (this.#session?.id === id) await this.#close(this.#session);
       else { await browser?.close().catch(() => undefined); this.#release(); }
       return { status: "unavailable" };
     } finally { this.#opening = undefined; }
   }
 
+  async #stop(session: OperatorSession): Promise<BrowserReply> {
+    const status = session.entryStop ?? (session.expired || session.page.isClosed() ? "closed" : "blocked");
+    await this.#close(session);
+    return { status };
+  }
+
   async #denied(session: OperatorSession) {
-    if (session.refused || session.expired || session.page.isClosed()) return true;
+    if (session.entryStop || session.refused || session.expired || session.unsupported || session.page.isClosed()) return true;
     const url = new URL(session.page.url());
-    if (url.origin !== origin || !operatorPaths.has(url.pathname)) return true;
+    if (url.origin !== origin || !operatorPaths.has(url.pathname)) {
+      if (!session.privateLogin) session.entryStop = "unexpected_location";
+      return true;
+    }
     const heading = await session.page.title();
-    if (blockedText.test(heading)) return true;
     const body = await session.page.locator("body").innerText({ timeout: 1800 }).catch(() => "");
-    return blockedText.test(body) || await session.page.locator('iframe[src*="/cdn-cgi/challenge-platform/"]').first().isVisible();
+    if (blockedText.test(heading) || blockedText.test(body) ||
+      await session.page.locator('iframe[src*="/cdn-cgi/challenge-platform/"]').first().isVisible()) return true;
+    return Boolean(session.entryStop || session.refused || session.expired || session.unsupported);
   }
 
   async #frame(session: OperatorSession): Promise<BrowserReply> {
-    if (await this.#denied(session)) { await this.#close(session); return { status: "blocked" }; }
-    const frame = await session.page.screenshot({ type: "jpeg", quality: 58, timeout: 3000 });
-    if (session.refused || session.expired || this.#session !== session) return { status: "closed" };
+    if (await this.#denied(session)) return this.#stop(session);
+    const frame = await session.page.screenshot({ type: "jpeg", quality: 70, timeout: 3000,
+      mask: [session.page.locator('input[type="password"]')], maskColor: "#e6ecf3" });
+    // The sign-in form can navigate or be challenged while a frame is being captured.
+    if (this.#session !== session || await this.#denied(session)) return this.#stop(session);
     return { status: "operator", frame: frame.toString("base64"), inputAllowed: loginPath(new URL(session.page.url())),
       width: session.viewport.width, height: session.viewport.height };
   }
@@ -179,7 +316,8 @@ export class EmersonAttendedBrowser {
   async #close(session: OperatorSession) {
     if (this.#session !== session) return;
     this.#session = undefined;
-    try { await session.cleanup(); await session.browser.close().catch(() => undefined); }
+    // Keep the request guard installed until a rejected page is actually closed.
+    try { await session.browser.close().catch(() => undefined); await session.cleanup(); }
     finally { this.#release(); }
   }
 }

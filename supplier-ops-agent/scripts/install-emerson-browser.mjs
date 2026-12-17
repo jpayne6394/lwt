@@ -6,9 +6,9 @@ import { dirname, join } from "node:path";
 if (process.env.RENDER === "true") {
   process.env.PLAYWRIGHT_BROWSERS_PATH = "0";
   const require = createRequire(import.meta.url);
-  execFileSync(process.execPath, [join(dirname(require.resolve("playwright/package.json")), "cli.js"), "install", "chromium", "--only-shell"], { stdio: "inherit" });
+  execFileSync(process.execPath, [join(dirname(require.resolve("playwright/package.json")), "cli.js"), "install", "chromium", "--no-shell"], { stdio: "inherit" });
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({ channel: "chromium", headless: true });
   try {
     const page = await browser.newPage();
     await page.setContent('<label>Email <input name="email"></label>');

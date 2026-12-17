@@ -1,7 +1,13 @@
 import type { Browser, Frame, Page, Route, Response } from "playwright";
 import { offerIdleBrowser } from "./browser-launcher.ts";
 
+export const EMERSON_ACCESS_MS = 5 * 60_000;
+
+// No persistent credential storage. Eviction or worker restart ends the session.
+// A retained page is never evidence of current access.
+export const EMERSON_TAB_MS = 8 * 60 * 60_000;
 type Owner = {
+  keepAttendedTab?: boolean;
   now: () => number;
   version: () => number;
   storefront: () => string;
@@ -9,19 +15,37 @@ type Owner = {
   refuse: () => void;
   requireSamePage?: () => boolean;
 };
-type HeldShop = { browser: Browser; page: Page; version: number; url: string; expires: number; detach: () => void };
+type HeldShop = { browser: Browser; page: Page; version: number; url: string; expires: number; closeAt: number; detach: () => void };
 const pause = (route: Route) => route.abort("blockedbyclient");
 
 /** One configured adapter owns this short-lived lease. No browser or identity is sent to a caller. */
 export class EmersonVerifiedShop {
   readonly #owner: Owner;
   readonly #verified = new WeakMap<Page, { version: number; url: string }>();
+  readonly #handoffDeadline = new WeakMap<Page, number>();
+  readonly #tabDeadline = new WeakMap<Page, number>();
   #held?: HeldShop;
+
+  // Set once when the designated orders account is first verified. Returning
+  // from an inventory or empty-cart read cannot renew the account deadline.
+  beginHandoff(page: Page) {
+    if (this.#handoffDeadline.has(page)) return;
+    const now = this.#owner.now();
+    if (this.#owner.keepAttendedTab && !this.#tabDeadline.has(page)) this.#tabDeadline.set(page, now + EMERSON_TAB_MS);
+    this.#handoffDeadline.set(page, Math.min(this.#tabDeadline.get(page) ?? Infinity, now + EMERSON_ACCESS_MS));
+  }
   constructor(owner: Owner) { this.#owner = owner; }
 
   get available() {
     const held = this.#held;
     return Boolean(held && held.expires > this.#owner.now() && this.#valid(held.browser, held.page, held));
+  }
+
+  get parked() {
+    const held = this.#held;
+    const now = this.#owner.now();
+    return Boolean(held && held.expires <= now && now < held.closeAt &&
+      this.#valid(held.browser, held.page, held));
   }
 
   // Only the authenticated catalog reader or a successful two-read empty
@@ -48,7 +72,11 @@ export class EmersonVerifiedShop {
     const dispose = () => { if (this.#held?.page === page) this.discard(); };
     const detachSlot = offerIdleBrowser(browser, dispose);
     if (!detachSlot) return false;
-    const duration = 60_000;
+    const now = this.#owner.now();
+    const expires = this.#handoffDeadline.get(page) ?? now + 60_000;
+    const closeAt = this.#tabDeadline.get(page) ?? expires;
+    const duration = closeAt - now;
+    if (expires <= now || duration <= 0) { detachSlot(); return false; }
     const timer = setTimeout(dispose, duration);
     timer.unref();
     const navigated = (frame: Frame) => { if (frame === page.mainFrame()) dispose(); };
@@ -69,7 +97,7 @@ export class EmersonVerifiedShop {
       page.off("crash", dispose);
       context.off("page", dispose);
     };
-    this.#held = { browser, page, ...proof, expires: this.#owner.now() + duration, detach };
+    this.#held = { browser, page, ...proof, expires, closeAt, detach };
     page.on("framenavigated", navigated);
     page.on("response", lateResponse);
     page.once("close", dispose);
@@ -92,24 +120,38 @@ export class EmersonVerifiedShop {
 
   /** Transfer ownership once. A failed account check closes the page and fails the job. */
   async take() {
+    if (this.parked) throw new Error("Staff account verification expired");
+    return this.#claim(false);
+  }
+
+  // A caller must perform fresh identity verification on the claimed page.
+  // Never issue a stock or cart operation under the expired permission.
+  async claimForIdentityCheck() {
+    if (!this.parked) return;
+    return this.#claim(true);
+  }
+
+  async #claim(identityOnly: boolean) {
     const shop = this.#detach();
     if (!shop) {
       if (this.#owner.requireSamePage?.()) throw new Error("Attended supplier browser is no longer available");
       return;
     }
     const { browser, page } = shop;
+    const until = identityOnly ? shop.closeAt : shop.expires;
     let claimed = false;
     try {
-      if (this.#owner.now() >= shop.expires || !this.#valid(browser,page,shop)) {
+      if (this.#owner.now() >= until || !this.#valid(browser,page,shop)) {
         if (this.#owner.requireSamePage?.()) throw new Error("Attended supplier browser is no longer available");
         return;
       }
       await this.#owner.recheck(page);
       await page.unroute("**/*", pause);
-      if (this.#owner.now() >= shop.expires || !this.#valid(browser,page,shop)) {
+      if (this.#owner.now() >= until || !this.#valid(browser,page,shop)) {
         if (this.#owner.requireSamePage?.()) throw new Error("Attended supplier browser is no longer available");
         return;
       }
+      if (identityOnly) this.#handoffDeadline.delete(page);
       claimed = true;
       return { browser, page };
     } finally {

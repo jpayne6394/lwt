@@ -1,5 +1,5 @@
 import { EMERSON_SIGN_IN } from "./emerson-public-login-observer.ts";
-import { EmersonAttendedBrowser, type BrowserRequest, type BrowserReply } from "./emerson-attended-browser.ts";
+import { EmersonAttendedBrowser, type PrivateSignIn, type BrowserRequest, type BrowserReply } from "./emerson-attended-browser.ts";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { normalizeSupplierRecord } from "./normalization.ts";
 import { launchEmersonBrowserRuntime as launchSupplierBrowser } from "./browser-launcher.ts";
@@ -81,6 +81,9 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   #needsReview = false;
   #attendedOnly = false;
   #attendedBrowser?: EmersonAttendedBrowser;
+  // This is the server-bound operator ID and the version of the worker's own
+  // verified read. No page handle or supplier state goes to the requester.
+  #inventoryOffer?: { id: string; version: number };
   async #ordered<T>(run: () => Promise<T>, onDelay?: () => T): Promise<T> {
     if (!this.#signedInCatalog) return run();
     const previous = this.#accountTail;
@@ -121,6 +124,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     // Never make the legacy feed, a public read or a different runtime an owner.
     if (this.#signedInCatalog && supplier.id === "emerson-ecologics" && this.#canAuthenticate()) {
       this.#shop = new EmersonVerifiedShop({
+        keepAttendedTab: true,
         now: this.#now, version: () => this.#session.version, storefront: () => this.#storefront(),
         refuse: () => this.#rememberRefusal("verification_required"),
         requireSamePage: () => this.#attendedOnly,
@@ -184,12 +188,97 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     return this.#shop ? this.#shop.use(run) : run();
   }
 
+  browserParked(): boolean {
+    return Boolean(this.#attendedOnly && this.#shop?.parked && this.#session.available &&
+      !this.#needsReview && !this.#renewalFailure);
+  }
+
+  async #useInventoryTab(request: BrowserRequest): Promise<BrowserReply> {
+    const offer = this.#inventoryOffer;
+    const shop = this.#shop;
+    if (!offer || request.id !== offer.id || !shop) return { status: "closed" };
+    if (request.action === "close") {
+      this.#inventoryOffer = undefined;
+      return { status: "closed" };
+    }
+    if (request.action !== "view" && request.action !== "handoff") return { status: "closed" };
+    if (this.#needsReview || this.#renewalFailure || this.#attendedOnly || offer.version !== this.#session.version ||
+        !shop.available || !this.#session.available) {
+      this.#inventoryOffer = undefined;
+      return { status: this.#needsReview ? "blocked" : "closed" };
+    }
+    if (this.#attending || this.#accountTail || this.#refreshPending) return { status: "busy" };
+    if (request.action === "view") return { status: "inventory_ready" };
+
+    // Take only this page, once. No fresh launch, credential entry, fallback,
+    // or externally supplied browser is allowed on an inventory handoff.
+    this.#inventoryOffer = undefined;
+    return this.#checkClaimedPage(offer.version, false);
+  }
+
+  async #checkClaimedPage(version: number, parked: boolean): Promise<BrowserReply> {
+    const shop = this.#shop;
+    if (!shop) return { status: "closed" };
+    this.#attending = true;
+    this.#attendedOnly = true;
+    let tab: Awaited<ReturnType<EmersonVerifiedShop["take"]>>;
+    let accepted = false;
+    try {
+      tab = parked ? await shop.claimForIdentityCheck() : await shop.take();
+      if (!tab || version !== this.#session.version || this.#needsReview) return { status: "closed" };
+      const status = await this.#acceptAttendedPage(tab.browser, tab.page);
+      accepted = status === "handed_off";
+      if (status === "blocked" || status === "identity_unconfirmed" || status === "account_mismatch")
+        this.#rememberRefusal("verification_required");
+      return { status };
+    } catch (error) {
+      if (error instanceof SupplierAdapterError) this.#rememberRefusal(error.kind);
+      return { status: this.#needsReview ? "blocked" : "unavailable" };
+    } finally {
+      if (!accepted) await tab?.browser.close().catch(() => undefined);
+      this.#attending = false;
+    }
+  }
+
   async attendedBrowser(request: BrowserRequest): Promise<BrowserReply> {
     if (!this.#shop || !this.#username) return { status: "unavailable" };
+    if (request.action === "recheck") {
+      // This is a private, status-only action. No open, credentials, form
+      // submission, input, or fallback if the tab has gone away.
+      if (this.#needsReview) return { status: "blocked" };
+      if (this.#attending || this.#accountTail || this.#refreshPending) return { status: "busy" };
+      if (!this.browserParked()) return { status: "closed" };
+      return this.#checkClaimedPage(this.#session.version, true);
+    }
+    if (request.action === "open" || request.action === "saved") {
+      if (this.#shop.parked) return { status: "busy" };
+      // Reject locally before visiting any login page. Never switch hosts,
+      // overwrite the configured catalog, or reopen a refused account.
+      if (this.#needsReview) return { status: "blocked" };
+      if (new URL(this.#storefront()).origin !== new URL(EMERSON_SIGN_IN).origin)
+        return { status: "configuration_mismatch" };
+      if (this.#attending || this.#accountTail || this.#refreshPending ||
+          (this.#renewalFailure && this.#renewalFailure.retryAt > this.#now())) return { status: "busy" };
+      if (this.#shop.available) {
+        if (this.#attendedOnly || this.#renewalFailure || !this.#session.available ||
+            (this.#inventoryOffer && this.#inventoryOffer.version === this.#session.version &&
+              (request.action === "saved" || this.#inventoryOffer.id !== request.id))) return { status: "busy" };
+        this.#inventoryOffer = { id: request.id, version: this.#session.version };
+        // The saved action already authorizes one private identity check. When
+        // inventory owns a tab, consume that exact page without starting a login.
+        // Never fall through to credentials on a failed or lost handoff.
+        if (request.action === "saved") return this.#useInventoryTab({ id: request.id, action: "handoff" });
+        return { status: "inventory_ready" };
+      }
+      this.#inventoryOffer = undefined;
+    } else if (this.#inventoryOffer) {
+      return this.#useInventoryTab(request);
+    }
     this.#attendedBrowser ??= new EmersonAttendedBrowser(
       this.#launchCartBrowser,
       () => {
-        if (this.#attending || this.#accountTail || this.#refreshPending) return false;
+        if (this.#attending || this.#accountTail || this.#refreshPending ||
+            this.#shop?.available) return false;
         this.#attending = true;
         this.#attendedOnly = true;
         this.#shop?.discard();
@@ -198,7 +287,36 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
       () => { this.#attending = false; },
       (browser, page) => this.#acceptAttendedPage(browser, page),
     );
-    return this.#attendedBrowser.handle(request);
+    if (request.action !== "saved") {
+      const reply = await this.#attendedBrowser.handle(request);
+      if (["blocked", "entry_denied", "entry_rate_limited", "entry_challenge", "account_mismatch",
+           "identity_unconfirmed", "unexpected_location"].includes(reply.status)) {
+        this.#rememberRefusal("verification_required");
+      }
+      return reply;
+    }
+    // A saved login is a single deliberate staff action after the shared preflight.
+    const username = this.#username, password = this.#password;
+    if (!password || !this.#signedInCatalog) return { status: "unavailable" };
+    const answer = await this.#attendedBrowser.handle(request, async (browser, page, gate) => {
+      try {
+        const result = await authenticateEmersonPage({ username, password, supplierId: this.supplier.id },
+          browser, emersonAuthProgress("saved_login"), page, gate);
+        return result.page === page ? "signed_in" : "unavailable";
+      } catch (error) {
+        this.#rememberRenewalFailure(error);
+        if (error instanceof SupplierAdapterError) {
+          if (error.kind === "verification_required" || error.kind === "two_factor_required") return "blocked";
+          if (error.authIssue === "credentials_rejected") return "sign_in_incomplete";
+        }
+        return "unavailable";
+      }
+    });
+    if (["entry_denied", "entry_rate_limited", "entry_challenge", "blocked", "identity_unconfirmed",
+         "account_mismatch", "unsupported_sign_in"].includes(answer.status)) {
+      this.#rememberRefusal("verification_required");
+    }
+    return { status: answer.status };
   }
 
   async #acceptAttendedPage(browser: import("playwright").Browser, page: import("playwright").Page) {
@@ -217,7 +335,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     await loginEmail.waitFor({ state: "visible", timeout: 7500 }).catch(() => undefined);
     if (await loginEmail.count() !== 1) return "sign_in_incomplete" as const;
     const visibleIdentity = await loginEmail.inputValue({ timeout: 2500 }).catch(() => "");
-    if (!visibleIdentity) return "sign_in_incomplete" as const;
+    if (!/^[^@\s*•]+@[^@\s*•]+$/.test(visibleIdentity.trim())) return "identity_unconfirmed" as const;
     if (visibleIdentity.trim().toLowerCase() !== username) return "account_mismatch" as const;
 
     const document = await page.goto(storefront, { waitUntil: "domcontentloaded", timeout: 12_000 });
@@ -232,6 +350,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     const session = this.#session.browser(header);
     await session.verified(page);
     if (!session.current?.() || page.url() !== storefront) return "sign_in_incomplete" as const;
+    shop.beginHandoff(page);
     shop.confirm(page);
     if (!await shop.offer(browser, page)) return "unavailable" as const;
     this.#needsReview = false;
@@ -373,7 +492,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   /** Staff-initiated account proof on the shared orders adapter. No product, Add or shipping input. */
   async verifyOrdersAccess(observe: ObserveSignIn) {
     if (!this.#signedInCatalog || !this.#canAuthenticate()) return "auth_required" as const;
-    if (this.#accountTail || this.#attending) return "unavailable" as const;
+    if (this.#accountTail || this.#attending || this.#shop?.parked) return "unavailable" as const;
     return this.#ordered(async () => {
       // Only this explicit staff operation may recheck a previously denied
       // orders account. Never turn a timer, inspection or health read into consent.
@@ -581,7 +700,11 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     if (this.#attendedOnly) {
       if (!this.#shop?.available || !this.#session.available) throw new EmersonSessionExpiredError(this.supplier.id);
       // A released browser may expire, but it never triggers an automatic second login.
-      return read(this.#session.header(this.#storefront()));
+      try { return await read(this.#session.header(this.#storefront())); }
+      catch (error) {
+        if (error instanceof SupplierAdapterError && !(error instanceof EmersonSessionExpiredError)) this.#rememberRefusal(error.kind);
+        throw error;
+      }
     }
     const previous = this.#session.version;
     // A browser queue alone cannot protect an HTTP read or a cart starting
@@ -779,7 +902,8 @@ async function holdVerificationFailure(page: import("playwright").Page, error: u
 }
 
 async function authenticateEmersonPage(input: EmersonLoginInput,
-  browser: import("playwright").Browser, progress: ReturnType<typeof emersonAuthProgress>) {
+  browser: import("playwright").Browser, progress: ReturnType<typeof emersonAuthProgress>,
+  ownedPage?: import("playwright").Page, gate?: PrivateSignIn) {
   let phase: SupplierAuthIssue = "browser_context_failed";
   let operation: EmersonLoginOperation = "readiness";
   let failureCategory: EmersonLoginFailureCategory = "other";
@@ -789,12 +913,21 @@ async function authenticateEmersonPage(input: EmersonLoginInput,
   let page: import("playwright").Page | undefined;
   try {
     progress("browser_context");
-    const context = await browser.newContext({ serviceWorkers: "block" });
-    const accountPage = await context.newPage();
+    const context = ownedPage?.context() ?? await browser.newContext({ serviceWorkers: "block" });
+    const accountPage = ownedPage ?? await context.newPage();
     page = accountPage;
-    const assertAccountUrl = () => assertSafeEmersonUrl(accountPage.url(), input.supplierId);
-    const challenge = () => activeEmersonChallenge(accountPage);
     let submitted = false;
+    const assertAccountUrl = () => {
+      assertSafeEmersonUrl(accountPage.url(), input.supplierId);
+      if (!ownedPage) return;
+      const url = new URL(accountPage.url());
+      if (context.pages().length !== 1 || url.origin !== new URL(EMERSON_SIGN_IN).origin ||
+          (!submitted && !/^\/login\/?$/.test(url.pathname))) {
+        throw new SupplierAdapterError(input.supplierId, "verification_required", "Orders sign-in page changed", "challenge_required");
+      }
+    };
+    const challenge = async () => gate && await gate.denied()
+      ? "verification_required" as const : activeEmersonChallenge(accountPage);
     let replyIssue: SupplierAuthIssue | undefined;
     try {
       // These controls were observed on the supplier's actual current sign-in page.
@@ -802,6 +935,7 @@ async function authenticateEmersonPage(input: EmersonLoginInput,
       progress("page_navigation");
       // Emerson publishes the apex host as its account sign-in origin.
       const response = await accountPage.goto(EMERSON_SIGN_IN, { waitUntil: "domcontentloaded", timeout: 60_000 });
+      if (ownedPage && !response) throw new SupplierAdapterError(input.supplierId, "login_failed", "Sign-in document unavailable", "supplier_page_unavailable");
       if (response) {
         const status = response.status();
         console.info("[supplier-sign-in] Login document status", status);
@@ -974,6 +1108,7 @@ async function authenticateEmersonPage(input: EmersonLoginInput,
       assertAccountUrl();
       const finalChallenge = await challenge();
       if (finalChallenge) throw new SupplierAdapterError(input.supplierId, finalChallenge, "Emerson account verification is required");
+      gate?.allowSubmit((email, password) => email === input.username && password === input.password);
       await signIn.click({ timeout: 15_000, noWaitAfter: true });
       submitted = true;
       phase = "login_confirmation_missing";

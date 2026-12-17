@@ -2,6 +2,7 @@ import { redeemProductReview } from "../shopify/reviewed-product-draft.ts";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { validEmersonCartTestTicket } from "./emerson-cart-ticket.ts";
 import { createEmersonPreparationHandoff } from "./emerson-preparation-handoff.ts";
+import { EMERSON_ACCESS_MS } from "../suppliers/emerson-verified-shop.ts";
 import { parseAttendedBrowserRequest, type BrowserRequest, type BrowserReply } from "../suppliers/emerson-attended-browser.ts";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { URL } from "node:url";
@@ -36,6 +37,30 @@ type InspectionResult = import("../suppliers/emerson-session-view.ts").SavedEmer
 type CartPhoto = import("../suppliers/emerson-cart-adapter.ts").EmptyCartPhoto;
 type TestCartOnce = (id: string, action: CartAction) => CartTestStatus | InspectionResult | CurrentCart | "running" | "busy" | "unrecorded";
 
+// These opaque IDs are generated or authenticated by Synapse. Neither an
+// operator session nor a supplier credential can be resumed by this path.
+type ConfirmedOwner = { owner: string; checkId: string };
+type BrowserCommand = { request: BrowserRequest; binding?: ConfirmedOwner } | { resumeOwner: string };
+type WorkerBrowserReply = BrowserReply | { status: "handed_off"; checkId: string; proofId: string; remainingMs: number };
+type PrivateCheck = { action: "saved" | "recheck"; binding?: ConfirmedOwner; status: BrowserReply["status"] };
+const opaqueId = (x: unknown): x is string => typeof x === "string" &&
+  /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(x);
+
+function readBrowserCommand(raw: unknown): BrowserCommand | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  const { owner, checkId, ...core } = raw as Record<string,unknown>;
+  if (core.action === "resume") {
+    if (!opaqueId(core.id) || Object.keys(raw).length !== 2) return;
+    return { resumeOwner: core.id };
+  }
+  const request = parseAttendedBrowserRequest(core);
+  if (!request) return;
+  if (owner === undefined && checkId === undefined && request.action !== "recheck") return { request };
+  if ((request.action !== "saved" && request.action !== "handoff" && request.action !== "recheck")
+      || !opaqueId(owner) || !opaqueId(checkId)) return;
+  return { request, binding: {owner, checkId} };
+}
+
 export type ServerContext = {
   repository: SupplierOpsRepository;
   suppliers: SupplierConfig[];
@@ -59,6 +84,7 @@ export type ServerContext = {
   verifyEmersonAccess?: (observe: ObserveSignIn) => Promise<InspectionResult>;
   emersonAttendedBrowser?: (request: BrowserRequest) => Promise<BrowserReply>;
   emersonSessionUsable?: () => boolean;
+  emersonBrowserParked?: () => boolean;
   inspectCurrentEmersonCart?: () => Promise<CurrentCart>;
   inspectEmersonAccount?: (observe: ObserveSignIn) => Promise<InspectionResult>;
   testEmersonCart?: (capture: (photo: CartPhoto) => void, observe: ObserveSignIn) => Promise<CartTestStatus>;
@@ -84,11 +110,12 @@ const lastEntryCheck = new WeakMap<ServerContext, number>();
 const lastConfigurationCheck = new WeakMap<ServerContext, number>();
 
 export function startServer(context: ServerContext, options: StartServerOptions) {
+  const parked = () => context.emersonBrowserParked?.() === true;
   const cartHandoff = createEmersonPreparationHandoff();
   const preparations = new Map<string, Promise<{ fingerprint: string; receipt: SupplierCartPrepareReceipt }>>();
   let lastPublicObservation = -Infinity, observingPublicLogin = false;
   const observePublicLoginOnce = async (): Promise<EmersonPublicLoginObservation | null> => {
-    if (observingPublicLogin || Date.now() - lastPublicObservation < 60_000) return null;
+    if (parked() || observingPublicLogin || Date.now() - lastPublicObservation < 60_000) return null;
     lastPublicObservation = Date.now(); observingPublicLogin = true;
     try { return projectPublicLoginObservation(await (context.observePublicEmersonLogin ?? observePublicEmersonLogin)()); }
     finally { observingPublicLogin = false; }
@@ -104,7 +131,8 @@ export function startServer(context: ServerContext, options: StartServerOptions)
       return previous.fingerprint === requestHash ? previous.receipt : cartPrepareReceipt(command, "blocked", "source_changed");
     }
     // No eviction: a process may refuse new work, never forget a mutation and replay it.
-    if (preparing || cleanupPending || preparations.size >= 1000) return cartPrepareReceipt(command, "blocked", "worker_unavailable");
+    if (preparing || cleanupPending || preparations.size >= 1000 || (command.supplierKey === "emerson-ecologics" && parked()))
+      return cartPrepareReceipt(command, "blocked", "worker_unavailable");
     lastEmpty = undefined;
     preparing = true;
     const pending = (async () => {
@@ -129,14 +157,18 @@ export function startServer(context: ServerContext, options: StartServerOptions)
   const cartTests = new Map<string, CartTestStatus | InspectionResult | CurrentCart | "running">();
   let cleanupPending = false;
   let nextAccountCheck = 0;
-  // A previous request cannot be replayed. Discard its positive proof on expiry or a new check.
-  let lastProof: { key: string; until: number } | undefined;
+  // After expiry only the original binding can authorize a new check of a parked tab.
+  let lastProof: { key: string; until: number; binding?: ConfirmedOwner } | undefined;
   let lastEmpty: { key: string; until: number } | undefined;
   const currentUntil = (id:string) => lastEmpty?.key === "current:" + id && lastProof?.key === "access:" + id
     ? new Date(Math.min(lastProof.until, lastEmpty.until)).toISOString() : undefined;
   function proofCurrent(id: string) {
-    return lastProof?.key === "access:" + id && Date.now() < lastProof.until && context.emersonSessionUsable?.() !== false;
+    return lastProof?.key === "access:" + id && Date.now() < lastProof.until && !parked() && context.emersonSessionUsable?.() !== false;
   }
+  // Opening the panel and confirming the account start different clocks.
+  // Reserve the original seat's tab through the latter, even while a stock
+  // read has borrowed the tab and the browser temporarily reports busy.
+  const hasBoundBrowser = () => Boolean(lastProof?.binding && Date.now() < lastProof.until);
   const testCartOnce: TestCartOnce = (id, action) => {
     const inspecting = action === "inspect" || action === "inspect_status";
     const verifying = action === "verify_access" || action === "access_status";
@@ -166,6 +198,7 @@ export function startServer(context: ServerContext, options: StartServerOptions)
       }).finally(() => { preparing = false; });
       return "running";
     }
+    if (hasBoundBrowser() || parked()) return "busy";
     const observe: ObserveSignIn = value => observations.set(key, value);
     if (inspecting || verifying) {
       // This action is independent of the test and never consumes a staged cart.
@@ -210,19 +243,88 @@ export function startServer(context: ServerContext, options: StartServerOptions)
       });
     return "running";
   };
-  const browserRequest = async (input: BrowserRequest): Promise<BrowserReply> => {
+  // Recovery reads can only return status. A replay in this worker process
+  // never repeats the submission, even after the normal cooldown expires.
+  const savedChecks = new Map<string, PrivateCheck>();
+  const usedTabIds = new Set<string>();
+  const canRecheck = (owner: string) => !preparing && !cleanupPending && lastProof?.binding?.owner === owner
+    && Date.now() >= lastProof.until && cartTests.get(lastProof.key) === "account_verified" && parked();
+  const browserRequest = async (command: BrowserCommand): Promise<WorkerBrowserReply> => {
     if (!context.emersonAttendedBrowser) return { status: "unavailable" };
+    if ("resumeOwner" in command) {
+      // Read only the in-memory state. Never launch, show a frame,
+      // re-authenticate, refresh the deadline or alter the empty-cart check.
+      const proof = lastProof;
+      const remainingMs = proof ? proof.until - Date.now() : 0;
+      if (canRecheck(command.resumeOwner)) return {status: "recheck_available"};
+      if (preparing || cleanupPending || !proof?.binding || proof.binding.owner !== command.resumeOwner ||
+        remainingMs <= 0 || remainingMs > EMERSON_ACCESS_MS || parked() || context.emersonSessionUsable?.() !== true ||
+        cartTests.get(proof.key) !== "account_verified") return { status: "closed" };
+      return { status: "handed_off", checkId: proof.binding.checkId, proofId: proof.key.slice("access:".length), remainingMs };
+    }
+    const { request: input, binding } = command;
     if (input.action === "view" && proofCurrent(input.id)) return { status: "handed_off" };
-    if (input.action === "open") {
-      if (preparing || Date.now() < nextAccountCheck) return { status: "busy" };
-      nextAccountCheck = Date.now() + 5 * 60_000;
+    const recheck = input.action === "recheck";
+    const privateCheck = input.action === "saved" || recheck;
+    const previous = savedChecks.get(input.id);
+    if (previous) {
+      if (input.action !== "view" && (input.action !== previous.action || binding?.owner !== previous.binding?.owner ||
+          binding?.checkId !== previous.binding?.checkId)) return { status: "closed" };
+      return { status: previous.status === "handed_off" && !proofCurrent(input.id) ? "closed" : previous.status };
+    }
+    // Compare the binding before consuming the original proof or the rate limit.
+    // A parked page has no operator controls or implicit login fallback.
+    if (recheck) {
+      if (!binding || !canRecheck(binding.owner) || usedTabIds.has(binding.checkId.toLowerCase()) ||
+          usedTabIds.has(input.id.toLowerCase()) || input.id.toLowerCase() === binding.checkId.toLowerCase() ||
+          cartTests.has("access:" + input.id) || cartTests.has("current:" + input.id)) return { status: "closed" };
+    } else if (parked()) {
+      return { status: input.action === "open" || input.action === "saved" ? "busy" : "closed" };
+    }
+    const ownerReservation = recheck ? lastProof : undefined;
+    const previousCheckLimit = nextAccountCheck;
+    if (input.action === "open" || privateCheck) {
+      if (preparing || hasBoundBrowser() || Date.now() < nextAccountCheck || (privateCheck && (savedChecks.size >= 1000 ||
+          cartTests.has("access:" + input.id)))) return { status: "busy" };
+      nextAccountCheck = Date.now() + EMERSON_ACCESS_MS;
       lastProof = undefined;
       lastEmpty = undefined;
     }
-    const answer = await context.emersonAttendedBrowser(input);
-    if (input.action === "handoff" && answer.status === "handed_off") {
+    let answer: BrowserReply;
+    if (input.action === "saved" || input.action === "recheck") {
+      preparing = true;
+      const record: PrivateCheck = { action: input.action, binding, status: "busy" };
+      savedChecks.set(input.id, record);
+      try {
+        const { status } = await context.emersonAttendedBrowser(input);
+        answer = { status: status === "operator" || status === "inventory_ready" || status === "recheck_available" ||
+          (status === "handed_off" && (parked() || !context.emersonSessionUsable?.()))
+          ? "unavailable" : status };
+      } catch { answer = { status: "unavailable" }; }
+      finally { preparing = false; }
+      // Only an in-flight operation stays busy. A rejected reservation has
+      // no pending result for a disconnected client to wait for.
+      record.status = answer.status === "busy" ? "closed" : answer.status;
+      // The adapter can reject a reservation before touching the parked page.
+      // Restore only its already-expired owner binding in this case. Keep both
+      // attempted IDs retired and never reinstate the previous empty-cart check.
+      if (answer.status === "busy" && ownerReservation?.binding && binding &&
+          ownerReservation.until <= Date.now() && parked()) {
+        usedTabIds.add(input.id.toLowerCase());
+        usedTabIds.add(binding.checkId.toLowerCase());
+        lastProof = ownerReservation;
+        nextAccountCheck = previousCheckLimit;
+      }
+    } else {
+      answer = await context.emersonAttendedBrowser(input);
+    }
+    if ((privateCheck || input.action === "handoff") && answer.status === "handed_off") {
       const key = "access:" + input.id;
-      lastProof = { key, until: Date.now() + 5 * 60_000 };
+      lastProof = { key, until: Date.now() + EMERSON_ACCESS_MS, binding };
+      // Keep the original IDs retired across every recheck of this one tab.
+      if (!recheck) usedTabIds.clear();
+      usedTabIds.add(input.id.toLowerCase());
+      if (binding) usedTabIds.add(binding.checkId.toLowerCase());
       cartTests.set(key, "account_verified");
     }
     return answer;
@@ -239,7 +341,7 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
   prepareOnce: (command: SupplierCartPrepareCommand) => Promise<SupplierCartPrepareReceipt>,
   observePublicLoginOnce: () => Promise<EmersonPublicLoginObservation | null>, testCartOnce: TestCartOnce, readPhoto: (id: string) => CartPhoto | undefined,
   readObservation: (key: string) => SignInObservation | undefined, cartHandoff: ReturnType<typeof createEmersonPreparationHandoff>,
-  currentUntil: (id:string) => string | undefined, browserRequest: (input: BrowserRequest) => Promise<BrowserReply>): Promise<void> {
+  currentUntil: (id:string) => string | undefined, browserRequest: (input: BrowserCommand) => Promise<WorkerBrowserReply>): Promise<void> {
   const url = new URL(request.url ?? "/", "http://localhost");
   if (url.pathname === "/intelligence" || url.pathname.startsWith("/api/intelligence")) {
     const authStatus = intelligenceAuthStatus(request, context);
@@ -370,7 +472,7 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
     }
     if (attendedBrowser) {
       try {
-        const input = parseAttendedBrowserRequest(await readJsonBody(request, 384));
+        const input = readBrowserCommand(await readJsonBody(request, 384));
         if (url.search || !input) { sendJson(response, 400, { status: "unavailable" }); return; }
         sendJson(response, 200, await browserRequest(input));
       } catch { sendJson(response, 503, { status: "unavailable" }); }
@@ -484,7 +586,8 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
       const signature=createHmac("sha256",token).update("emerson-entry:v1:"+signed[1]+":"+body.expected).digest("hex");
       if (!safeSecretMatch(signed[2],signature)) { sendJson(response,401,{ok:false});return; }
       const flags=context.emersonConfiguration?.(body.expected);
-      if (!flags?.accountMatches || !flags.passwordConfigured || flags.renewalPending || flags.sessionAvailable || flags.cooldown) {
+      if (!flags?.accountMatches || !flags.passwordConfigured || flags.renewalPending || flags.sessionAvailable || flags.cooldown ||
+          context.emersonBrowserParked?.()) {
         sendJson(response,409,{ok:false});return;
       }
       if (Date.now()-(lastEntryCheck.get(context) ?? -Infinity)<3_600_000) {
@@ -554,6 +657,10 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
         ? input.supplierKey : null;
       if (!supplierKey || !context.suppliers.some((supplier) => supplier.id === supplierKey)) {
         sendJson(response, 400, { error: "supplier_auth_check_arguments_invalid" });
+        return;
+      }
+      if (supplierKey === "emerson-ecologics" && context.emersonBrowserParked?.()) {
+        sendJson(response, 409, { error: "supplier_auth_check_unavailable" });
         return;
       }
       const result = await context.checkSupplierAuthentication(supplierKey);
