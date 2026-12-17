@@ -18,7 +18,7 @@ const command: SupplierCartPrepareCommand = {
 };
 const origin="https://emersonecologics.com";
 const cases=["inspect","inventory","fresh","reconcile","refused","late403","limited","occupied","duplicate","changed","wrongPack",
-  "attended","attendedBlocked","attendedWrongAccount","attendedOccupied"] as const;
+  "attended","attendedBlocked","attendedWrongAccount","attendedOccupied","attendedExpired","attendedRecovered"] as const;
 const joined = process.argv.includes("--orders");
 const attendedOnly = process.argv.includes("--attended");
 const appRoot=process.argv[process.argv.indexOf("--dispatch")+1];
@@ -34,6 +34,7 @@ async function exercise(scenario:typeof cases[number],width:number) {
   const contexts:BrowserContext[]=[];
   const problems:string[]=[], edits:string[]=[];
   let pages=0, forms=0, proof=0, units=0, summaries=0, deliveries=0, emptyReads=0, forbidden=0, unexpectedRenewals=0;
+  let timeOffset=0;
   const attended=scenario.startsWith("attended");
   const card='<div aria-busy="false"><a aria-label="Example" data-testid="go-to-pdp" href="/products/detail/pack/DY0007">Example</a>'+
     '<span data-testid="aviary-dropdown-button-base">300 tablets</span><p>In stock</p><button>Add to cart</button></div>';
@@ -151,6 +152,7 @@ async function exercise(scenario:typeof cases[number],width:number) {
   },3000);
   const adapter=new EmersonCatalogSupplierAdapter(supplier,{
     signedInCatalog:true,username:"orders@example.invalid",password:"synthetic-only",
+    nowImpl:()=>Date.now()+timeOffset,
     cookieHeader:scenario==="fresh" || attended?undefined:"session=synthetic",launchCartBrowserImpl:launch,
     fetchImpl:async()=>{throw Error("no HTTP fallback")},
     authenticateSessionImpl:scenario==="fresh"?undefined:async()=>{unexpectedRenewals++;throw Error("unexpected renewal")},
@@ -159,15 +161,20 @@ async function exercise(scenario:typeof cases[number],width:number) {
   try{
     if(workbench) {
       const name=attended?scenario:scenario==="refused"?"checkedColdStop":scenario==="occupied"?"checkedOccupied":"checkedFresh";
-      await workbench.runJoined(engine,width,adapter,command,name,gateway);
+      await workbench.runJoined(engine,width,adapter,command,name,gateway,()=>{timeOffset+=61_000});
       result=name;
       assert.deepEqual([pages,unexpectedRenewals,forbidden,problems.length],[1,0,0,0]);
-      assert.deepEqual(edits,scenario==="fresh"||scenario==="attended"?["add"]:[]);
+      assert.deepEqual(edits,scenario==="fresh"||scenario==="attended"||scenario==="attendedRecovered"?["add"]:[]);
       assert.equal(forms,Number(scenario==="fresh"||attended));
-      if(scenario==="fresh"||scenario==="attended") assert.deepEqual([summaries,deliveries,units],[2,2,1]);
+      if(scenario==="fresh"||scenario==="attended"||scenario==="attendedRecovered") assert.deepEqual([summaries,deliveries,units],[2,2,1]);
+      if(scenario==="attendedExpired") {
+        assert.equal((await adapter.prepareCart(command)).reason,"auth_required");
+        assert.equal(pages,1);
+      }
       return;
     }
-    if (scenario==="attended" || scenario==="attendedBlocked" || scenario==="attendedWrongAccount" || scenario==="attendedOccupied") {
+    if (scenario==="attended" || scenario==="attendedBlocked" || scenario==="attendedWrongAccount" ||
+        scenario==="attendedOccupied" || scenario==="attendedExpired" || scenario==="attendedRecovered") {
       throw new Error("Attended browser cases require the joined Synapse test");
     }
     if(dispatch) {

@@ -212,6 +212,7 @@ export function startServer(context: ServerContext, options: StartServerOptions)
   };
   const browserRequest = async (input: BrowserRequest): Promise<BrowserReply> => {
     if (!context.emersonAttendedBrowser) return { status: "unavailable" };
+    if (input.action === "view" && proofCurrent(input.id)) return { status: "handed_off" };
     if (input.action === "open") {
       if (preparing || Date.now() < nextAccountCheck) return { status: "busy" };
       nextAccountCheck = Date.now() + 5 * 60_000;
