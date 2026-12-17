@@ -2,6 +2,7 @@ import { redeemProductReview } from "../shopify/reviewed-product-draft.ts";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { validEmersonCartTestTicket } from "./emerson-cart-ticket.ts";
 import { createEmersonPreparationHandoff } from "./emerson-preparation-handoff.ts";
+import { parseAttendedBrowserRequest, type BrowserRequest, type BrowserReply } from "../suppliers/emerson-attended-browser.ts";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { URL } from "node:url";
 import { redeemInventoryAudit, inventoryWriterStatus } from "../shopify/synapse-inventory-apply.ts";
@@ -56,6 +57,7 @@ export type ServerContext = {
     sessionAvailable: boolean; renewalPending: boolean; cooldown: boolean;
   } | null;
   verifyEmersonAccess?: (observe: ObserveSignIn) => Promise<InspectionResult>;
+  emersonAttendedBrowser?: (request: BrowserRequest) => Promise<BrowserReply>;
   emersonSessionUsable?: () => boolean;
   inspectCurrentEmersonCart?: () => Promise<CurrentCart>;
   inspectEmersonAccount?: (observe: ObserveSignIn) => Promise<InspectionResult>;
@@ -208,8 +210,24 @@ export function startServer(context: ServerContext, options: StartServerOptions)
       });
     return "running";
   };
+  const browserRequest = async (input: BrowserRequest): Promise<BrowserReply> => {
+    if (!context.emersonAttendedBrowser) return { status: "unavailable" };
+    if (input.action === "open") {
+      if (preparing || Date.now() < nextAccountCheck) return { status: "busy" };
+      nextAccountCheck = Date.now() + 5 * 60_000;
+      lastProof = undefined;
+      lastEmpty = undefined;
+    }
+    const answer = await context.emersonAttendedBrowser(input);
+    if (input.action === "handoff" && answer.status === "handed_off") {
+      const key = "access:" + input.id;
+      lastProof = { key, until: Date.now() + 5 * 60_000 };
+      cartTests.set(key, "account_verified");
+    }
+    return answer;
+  };
   const server = createServer((request, response) => {
-    void handleRequest(context, request, response, prepareOnce, observePublicLoginOnce, testCartOnce, readPhoto, key => observations.get(key), cartHandoff, currentUntil);
+    void handleRequest(context, request, response, prepareOnce, observePublicLoginOnce, testCartOnce, readPhoto, key => observations.get(key), cartHandoff, currentUntil, browserRequest);
   });
 
   server.listen(options.port, options.host ?? "0.0.0.0");
@@ -220,7 +238,7 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
   prepareOnce: (command: SupplierCartPrepareCommand) => Promise<SupplierCartPrepareReceipt>,
   observePublicLoginOnce: () => Promise<EmersonPublicLoginObservation | null>, testCartOnce: TestCartOnce, readPhoto: (id: string) => CartPhoto | undefined,
   readObservation: (key: string) => SignInObservation | undefined, cartHandoff: ReturnType<typeof createEmersonPreparationHandoff>,
-  currentUntil: (id:string) => string | undefined): Promise<void> {
+  currentUntil: (id:string) => string | undefined, browserRequest: (input: BrowserRequest) => Promise<BrowserReply>): Promise<void> {
   const url = new URL(request.url ?? "/", "http://localhost");
   if (url.pathname === "/intelligence" || url.pathname.startsWith("/api/intelligence")) {
     const authStatus = intelligenceAuthStatus(request, context);
@@ -330,9 +348,10 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
   }
 
   const cartTest = url.pathname === "/api/suppliers/emerson-cart-test";
+  const attendedBrowser = url.pathname === "/api/suppliers/emerson-attended-browser";
   const stageCart = url.pathname === "/api/suppliers/cart-stage";
   const executeStaged = url.pathname === "/api/suppliers/cart-prepare-staged";
-  if (request.method === "POST" && (cartTest || stageCart || executeStaged || url.pathname === "/api/suppliers/cart-prepare")) {
+  if (request.method === "POST" && (cartTest || attendedBrowser || stageCart || executeStaged || url.pathname === "/api/suppliers/cart-prepare")) {
     response.setHeader("Cache-Control", "no-store");
     const token = context.supplierCartPrepareToken;
     if (!token || token.length < 32 || token.length > 4096 || /[\r\n]/.test(token)
@@ -347,6 +366,14 @@ async function handleRequest(context: ServerContext, request: IncomingMessage, r
     }
     if (!/^application\/json(?:;.*)?$/i.test(String(request.headers["content-type"] ?? "").trim())) {
       sendJson(response, 415, { error: "supplier_cart_prepare_content_type_required" }); return;
+    }
+    if (attendedBrowser) {
+      try {
+        const input = parseAttendedBrowserRequest(await readJsonBody(request, 384));
+        if (url.search || !input) { sendJson(response, 400, { status: "unavailable" }); return; }
+        sendJson(response, 200, await browserRequest(input));
+      } catch { sendJson(response, 503, { status: "unavailable" }); }
+      return;
     }
     if (cartTest) {
       try {

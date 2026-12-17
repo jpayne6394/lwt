@@ -17,8 +17,10 @@ const command: SupplierCartPrepareCommand = {
     city:"Richmond",province:"Virginia",postalCode:"23220",country:"US"},
 };
 const origin="https://emersonecologics.com";
-const cases=["inspect","inventory","fresh","reconcile","refused","late403","limited","occupied","duplicate","changed","wrongPack"] as const;
+const cases=["inspect","inventory","fresh","reconcile","refused","late403","limited","occupied","duplicate","changed","wrongPack",
+  "attended","attendedBlocked","attendedWrongAccount","attendedOccupied"] as const;
 const joined = process.argv.includes("--orders");
+const attendedOnly = process.argv.includes("--attended");
 const appRoot=process.argv[process.argv.indexOf("--dispatch")+1];
 const gateway=process.argv[process.argv.indexOf("--dispatch")+2];
 const dispatch = process.argv.includes("--dispatch")
@@ -32,10 +34,11 @@ async function exercise(scenario:typeof cases[number],width:number) {
   const contexts:BrowserContext[]=[];
   const problems:string[]=[], edits:string[]=[];
   let pages=0, forms=0, proof=0, units=0, summaries=0, deliveries=0, emptyReads=0, forbidden=0, unexpectedRenewals=0;
+  const attended=scenario.startsWith("attended");
   const card='<div aria-busy="false"><a aria-label="Example" data-testid="go-to-pdp" href="/products/detail/pack/DY0007">Example</a>'+
     '<span data-testid="aviary-dropdown-button-base">300 tablets</span><p>In stock</p><button>Add to cart</button></div>';
   const header=()=>`<button aria-label="Account Dropdown">Account</button>
-    <button id="basket" onclick="drawer.hidden=false">Cart (${scenario==="occupied"?2:units})</button>
+    <button id="basket" onclick="drawer.hidden=false">Cart (${scenario==="occupied"||scenario==="attendedOccupied"?2:units})</button>
     <aside hidden id="drawer">Your cart is empty</aside>`;
   const write=(operation:string)=>`fetch('/graphql',{method:'POST',headers:{'content-type':'application/json'},
     body:JSON.stringify({query:'mutation Edit { ${operation} { id } }'})}).then(r=>r.json())`;
@@ -58,6 +61,18 @@ async function exercise(scenario:typeof cases[number],width:number) {
       return {status:200,contentType:"application/json",body:"{}"};
     }
     if(req.method()!=="GET" || !req.isNavigationRequest())return unexpected();
+    if(url.pathname==="/login" && attended) {
+      forms++;
+      if (scenario==="attendedBlocked") return html("<h1>Access denied</h1>",403);
+      return html(`<input autofocus aria-label="Login email" id="email" value="orders@example.invalid" style="position:absolute;top:72px;left:56px">
+        <input aria-label="Password" id="secret" type="password" style="position:absolute;top:118px;left:56px">
+        <button style="position:absolute;top:168px;left:56px;width:140px"
+         onclick="if(secret.value==='T'){sessionStorage.proof='yes';location.href='/shop'}">Sign in</button>`);
+    }
+    if(url.pathname==="/account/security" && attended) {
+      const identity=scenario==="attendedWrongAccount"?"another@example.invalid":"orders@example.invalid";
+      return html(`<label>Login email<input value="${identity}"></label>`);
+    }
     if(url.pathname==="/login" && scenario==="fresh" && ++forms===1) {
       return html(`<label>Email<input id="email"></label><label>Password<input id="password" type="password"></label>
         <button onclick="sessionStorage.proof='yes';location.href='/shop'">Sign in</button>`);
@@ -67,8 +82,9 @@ async function exercise(scenario:typeof cases[number],width:number) {
       if(lookup && lookup!=='"DY0007"')return unexpected();
       if(!proof++){
         if(scenario==="refused")return html(header()+card,403);
-        if(scenario==="fresh")await contexts[0].addCookies([{url:origin+"/",name:"session",value:"example",secure:true}]);
-        return html('<script>sessionStorage.proof="yes"</script>'+header()+card);
+        if(scenario==="fresh" || attended)await contexts[0].addCookies([{url:origin+"/",name:"session",value:"example",secure:true}]);
+        return html((attended?'<script>if(sessionStorage.proof!=="yes")throw Error("No operator sign-in")</script>':
+          '<script>sessionStorage.proof="yes"</script>')+header()+card);
       }
       // The archived bug creates another context. It never inherits the first tab's proof.
       if(freshTab || scenario==="late403" || scenario==="limited")
@@ -135,21 +151,24 @@ async function exercise(scenario:typeof cases[number],width:number) {
   },3000);
   const adapter=new EmersonCatalogSupplierAdapter(supplier,{
     signedInCatalog:true,username:"orders@example.invalid",password:"synthetic-only",
-    cookieHeader:scenario==="fresh"?undefined:"session=synthetic",launchCartBrowserImpl:launch,
+    cookieHeader:scenario==="fresh" || attended?undefined:"session=synthetic",launchCartBrowserImpl:launch,
     fetchImpl:async()=>{throw Error("no HTTP fallback")},
     authenticateSessionImpl:scenario==="fresh"?undefined:async()=>{unexpectedRenewals++;throw Error("unexpected renewal")},
   });
   let result="";
   try{
     if(workbench) {
-      const name=scenario==="refused"?"checkedColdStop":scenario==="occupied"?"checkedOccupied":"checkedFresh";
+      const name=attended?scenario:scenario==="refused"?"checkedColdStop":scenario==="occupied"?"checkedOccupied":"checkedFresh";
       await workbench.runJoined(engine,width,adapter,command,name,gateway);
       result=name;
       assert.deepEqual([pages,unexpectedRenewals,forbidden,problems.length],[1,0,0,0]);
-      assert.deepEqual(edits,scenario==="fresh"?["add"]:[]);
-      assert.equal(forms,Number(scenario==="fresh"));
-      if(scenario==="fresh") assert.deepEqual([summaries,deliveries,units],[2,2,1]);
+      assert.deepEqual(edits,scenario==="fresh"||scenario==="attended"?["add"]:[]);
+      assert.equal(forms,Number(scenario==="fresh"||attended));
+      if(scenario==="fresh"||scenario==="attended") assert.deepEqual([summaries,deliveries,units],[2,2,1]);
       return;
+    }
+    if (scenario==="attended" || scenario==="attendedBlocked" || scenario==="attendedWrongAccount" || scenario==="attendedOccupied") {
+      throw new Error("Attended browser cases require the joined Synapse test");
     }
     if(dispatch) {
       const receipt=await dispatch(adapter,command,scenario);
@@ -222,7 +241,9 @@ try{
   let failures=0;
   if(workbench) await workbench.build();
   for(const width of [1440,390])for(const scenario of cases){
-    if(workbench ? !["fresh","refused","occupied"].includes(scenario) : dispatch && ["inspect","fresh","reconcile"].includes(scenario))continue;
+    const attended=scenario.startsWith("attended");
+    if(attendedOnly ? !workbench||!attended : attended ||
+      (workbench ? !["fresh","refused","occupied"].includes(scenario) : dispatch && ["inspect","fresh","reconcile"].includes(scenario)))continue;
     try{await exercise(scenario,width);}catch(error){console.error({scenario,width,error});failures++;}
   }
   assert.equal(failures,0);

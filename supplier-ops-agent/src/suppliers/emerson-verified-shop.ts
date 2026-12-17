@@ -7,6 +7,7 @@ type Owner = {
   storefront: () => string;
   recheck: (page: Page) => Promise<void>;
   refuse: () => void;
+  requireSamePage?: () => boolean;
 };
 type HeldShop = { browser: Browser; page: Page; version: number; url: string; expires: number; detach: () => void };
 const pause = (route: Route) => route.abort("blockedbyclient");
@@ -17,6 +18,11 @@ export class EmersonVerifiedShop {
   readonly #verified = new WeakMap<Page, { version: number; url: string }>();
   #held?: HeldShop;
   constructor(owner: Owner) { this.#owner = owner; }
+
+  get available() {
+    const held = this.#held;
+    return Boolean(held && held.expires > this.#owner.now() && this.#valid(held.browser, held.page, held));
+  }
 
   // Only the authenticated catalog reader or a successful two-read empty
   // inspection on its tab may offer a page. Never retain a tab after an edit.
@@ -87,14 +93,23 @@ export class EmersonVerifiedShop {
   /** Transfer ownership once. A failed account check closes the page and fails the job. */
   async take() {
     const shop = this.#detach();
-    if (!shop) return;
+    if (!shop) {
+      if (this.#owner.requireSamePage?.()) throw new Error("Attended supplier browser is no longer available");
+      return;
+    }
     const { browser, page } = shop;
     let claimed = false;
     try {
-      if (this.#owner.now() >= shop.expires || !this.#valid(browser,page,shop)) return;
+      if (this.#owner.now() >= shop.expires || !this.#valid(browser,page,shop)) {
+        if (this.#owner.requireSamePage?.()) throw new Error("Attended supplier browser is no longer available");
+        return;
+      }
       await this.#owner.recheck(page);
       await page.unroute("**/*", pause);
-      if (this.#owner.now() >= shop.expires || !this.#valid(browser,page,shop)) return;
+      if (this.#owner.now() >= shop.expires || !this.#valid(browser,page,shop)) {
+        if (this.#owner.requireSamePage?.()) throw new Error("Attended supplier browser is no longer available");
+        return;
+      }
       claimed = true;
       return { browser, page };
     } finally {

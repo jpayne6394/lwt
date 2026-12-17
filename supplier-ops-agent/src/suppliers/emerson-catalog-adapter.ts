@@ -1,4 +1,5 @@
 import { EMERSON_SIGN_IN } from "./emerson-public-login-observer.ts";
+import { EmersonAttendedBrowser, type BrowserRequest, type BrowserReply } from "./emerson-attended-browser.ts";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { normalizeSupplierRecord } from "./normalization.ts";
 import { launchEmersonBrowserRuntime as launchSupplierBrowser } from "./browser-launcher.ts";
@@ -78,6 +79,8 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   #accountTail?: Promise<void>;
   #attending = false;
   #needsReview = false;
+  #attendedOnly = false;
+  #attendedBrowser?: EmersonAttendedBrowser;
   async #ordered<T>(run: () => Promise<T>, onDelay?: () => T): Promise<T> {
     if (!this.#signedInCatalog) return run();
     const previous = this.#accountTail;
@@ -120,6 +123,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
       this.#shop = new EmersonVerifiedShop({
         now: this.#now, version: () => this.#session.version, storefront: () => this.#storefront(),
         refuse: () => this.#rememberRefusal("verification_required"),
+        requireSamePage: () => this.#attendedOnly,
         recheck: async page => {
           this.#respectRefusal();
           if (!await createEmersonAccountVerifier(page, supplier.id)() || !await this.#session.matches(page)) {
@@ -180,9 +184,65 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     return this.#shop ? this.#shop.use(run) : run();
   }
 
+  async attendedBrowser(request: BrowserRequest): Promise<BrowserReply> {
+    if (!this.#shop || !this.#username) return { status: "unavailable" };
+    this.#attendedBrowser ??= new EmersonAttendedBrowser(
+      this.#launchCartBrowser,
+      () => {
+        if (this.#attending || this.#accountTail || this.#refreshPending) return false;
+        this.#attending = true;
+        this.#attendedOnly = true;
+        this.#shop?.discard();
+        return true;
+      },
+      () => { this.#attending = false; },
+      (browser, page) => this.#acceptAttendedPage(browser, page),
+    );
+    return this.#attendedBrowser.handle(request);
+  }
+
+  async #acceptAttendedPage(browser: import("playwright").Browser, page: import("playwright").Page) {
+    const shop = this.#shop;
+    const username = this.#username?.trim().toLowerCase();
+    if (!shop || !username) return "unavailable" as const;
+    const account = new URL("/account/security", EMERSON_SIGN_IN).href;
+    const storefront = this.#storefront();
+    if (new URL(storefront).origin !== new URL(account).origin) return "unavailable" as const;
+    const refused = (doc: import("playwright").Response | null) => Boolean(doc &&
+      ([403, 429].includes(doc.status()) || doc.headers()["cf-mitigated"] === "challenge"));
+    const security = await page.goto(account, { waitUntil: "domcontentloaded", timeout: 12_000 });
+    if (refused(security)) return "blocked" as const;
+    if (!security?.ok() || page.url() !== account) return "sign_in_incomplete" as const;
+    const loginEmail = page.getByRole("textbox", { name: "Login email", exact: true });
+    await loginEmail.waitFor({ state: "visible", timeout: 7500 }).catch(() => undefined);
+    if (await loginEmail.count() !== 1) return "sign_in_incomplete" as const;
+    const visibleIdentity = await loginEmail.inputValue({ timeout: 2500 }).catch(() => "");
+    if (!visibleIdentity) return "sign_in_incomplete" as const;
+    if (visibleIdentity.trim().toLowerCase() !== username) return "account_mismatch" as const;
+
+    const document = await page.goto(storefront, { waitUntil: "domcontentloaded", timeout: 12_000 });
+    if (refused(document)) return "blocked" as const;
+    if (!document?.ok() || page.url() !== storefront || !(await waitForEmersonAccountHeader(page, this.supplier.id, Date.now() + 4000)) ||
+      !await createEmersonAccountVerifier(page, this.supplier.id)()) return "sign_in_incomplete" as const;
+    // The accepted account stays in this worker. Session state is never sent to Synapse or the agent.
+    const cookies = await page.context().cookies(storefront);
+    const header = cookies.filter(cookie => !cookie.partitionKey && /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(cookie.name)
+      && cookie.value && !/[;\r\n]/.test(cookie.value)).map(cookie => cookie.name + "=" + cookie.value).join("; ");
+    if (!header || header.length > 64_000) return "sign_in_incomplete" as const;
+    const session = this.#session.browser(header);
+    await session.verified(page);
+    if (!session.current?.() || page.url() !== storefront) return "sign_in_incomplete" as const;
+    shop.confirm(page);
+    if (!await shop.offer(browser, page)) return "unavailable" as const;
+    this.#needsReview = false;
+    this.#renewalFailure = undefined;
+    return "handed_off" as const;
+  }
+
   // The server additionally binds inspection to a fresh, seat-scoped account proof.
   ordersSessionUsable(): boolean {
     return this.#signedInCatalog && this.#canAuthenticate() && this.#session.available
+      && (!this.#attendedOnly || this.#shop?.available === true)
       && !this.#needsReview && !this.#refreshPending && !this.#attending && !this.#renewalFailure;
   }
 
@@ -283,7 +343,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   }
 
   async inspectSavedSession(observe?: ObserveSignIn): Promise<import("./emerson-session-view.ts").SavedEmersonSessionStatus> {
-    if (this.#accountTail) return "unavailable";
+    if (this.#accountTail || this.#attending) return "unavailable";
     return this.#ordered(() => this.#inspectStored(observe));
   }
 
@@ -313,11 +373,12 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   /** Staff-initiated account proof on the shared orders adapter. No product, Add or shipping input. */
   async verifyOrdersAccess(observe: ObserveSignIn) {
     if (!this.#signedInCatalog || !this.#canAuthenticate()) return "auth_required" as const;
-    if (this.#accountTail) return "unavailable" as const;
+    if (this.#accountTail || this.#attending) return "unavailable" as const;
     return this.#ordered(async () => {
       // Only this explicit staff operation may recheck a previously denied
       // orders account. Never turn a timer, inspection or health read into consent.
       this.#attending = true;
+      this.#attendedOnly = false;
       const held = this.#needsReview ? this.#renewalFailure : undefined;
       if (held && held.retryAt <= this.#now()) {
         this.#needsReview = false;
@@ -517,6 +578,11 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     const pageStop = this.#heldLoginPage(observe);
     if (pageStop) throw new SupplierLoginPageRefusal(this.supplier.id, pageStop);
     this.#respectRefusal();
+    if (this.#attendedOnly) {
+      if (!this.#shop?.available || !this.#session.available) throw new EmersonSessionExpiredError(this.supplier.id);
+      // A released browser may expire, but it never triggers an automatic second login.
+      return read(this.#session.header(this.#storefront()));
+    }
     const previous = this.#session.version;
     // A browser queue alone cannot protect an HTTP read or a cart starting
     // while inventory is renewing. Join that attempt, including its refusal.
@@ -1434,7 +1500,21 @@ export async function readRenderedEmersonCatalog(
         evidence.searchParams.set("query", search.searchParams.get("query")!);
         pack.url = evidence.href;
       }
-      return { responseUrl: catalogPage.url(), records: pack ? [pack] : [] };
+      const responseUrl = catalogPage.url();
+      if (held && browser && shop) {
+        const home = new URL("/shop", accountUrl).href;
+        const returned = await catalogPage.goto(home, { waitUntil: "domcontentloaded", timeout: 15_000 });
+        if (!returned?.ok() || await returned.headerValue("cf-mitigated") === "challenge" || catalogPage.url() !== home) {
+          throw new SupplierAdapterError(supplierId, "verification_required", "Emerson account unavailable after the package check");
+        }
+        await requireEmersonSession(catalogPage, supplierId, 10_000);
+        await session.verified(catalogPage);
+        if (session.current?.()) {
+          shop.confirm(catalogPage);
+          retained = await shop.offer(browser, catalogPage);
+        }
+      }
+      return { responseUrl, records: pack ? [pack] : [] };
     }
     if (shop && document?.ok() && session?.current?.() && accountUrl === catalogPage.url()) {
       shop.confirm(catalogPage);
