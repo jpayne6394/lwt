@@ -147,8 +147,10 @@ export class EmersonAttendedBrowser {
     if (this.#opening || this.#busy || this.#session || !this.#reserve()) return { status: "busy" };
     this.#opening = id;
     let browser: Browser | undefined;
+    let stage = "launch";
     try {
       browser = await this.#launch();
+      stage = "context";
       const context = await browser.newContext({ viewport, serviceWorkers: "block", acceptDownloads: false });
       const page = await context.newPage();
       await page.setViewportSize(viewport);
@@ -283,10 +285,17 @@ export class EmersonAttendedBrowser {
         }
         return await this.#handoff(session);
       }
+      stage = "navigation";
       const first = await page.goto(EMERSON_SIGN_IN, { waitUntil: "domcontentloaded", timeout: 25_000 });
       if (!first?.ok() && !session.refused && !session.operatorVerification) session.entryStop ??= "entry_unavailable";
+      stage = "frame";
       return await this.#frame(session);
-    } catch {
+    } catch (error) {
+      if (!login) console.warn("[emerson-operator] Browser open failed", {
+        stage,
+        timeout: error instanceof Error && error.name === "TimeoutError",
+        verification: this.#session?.operatorVerification === true,
+      });
       if (this.#session?.id === id && this.#session.entryStop) return await this.#stop(this.#session);
       if (this.#session?.id === id) await this.#close(this.#session);
       else { await browser?.close().catch(() => undefined); this.#release(); }
@@ -318,7 +327,8 @@ export class EmersonAttendedBrowser {
 
   async #frame(session: OperatorSession): Promise<BrowserReply> {
     if (await this.#denied(session)) return this.#stop(session);
-    const frame = await session.page.screenshot({ type: "jpeg", quality: 70, timeout: 3000,
+    const frame = await session.page.screenshot({ type: "jpeg", quality: 70,
+      timeout: session.operatorVerification ? 9000 : 3000,
       mask: [session.page.locator('input[type="password"]')], maskColor: "#e6ecf3" });
     // The sign-in form can navigate or be challenged while a frame is being captured.
     if (this.#session !== session || await this.#denied(session)) return this.#stop(session);
