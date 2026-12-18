@@ -4,7 +4,7 @@ import { EMERSON_SIGN_IN } from "./emerson-public-login-observer.ts";
 
 export const attendedViewport = { width: 960, height: 640 };
 const compactViewport = { width: 420, height: 640 };
-export const attendedBrowserKeys = ["Tab", "Shift+Tab", "Enter", "Escape", "Backspace", "Delete",
+export const attendedBrowserKeys = ["Tab", "Shift+Tab", "Enter", "Space", "Escape", "Backspace", "Delete",
   "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "Control+a"] as const;
 export type BrowserInput =
   | { kind: "click"; x: number; y: number }
@@ -17,7 +17,7 @@ export type BrowserRequest = { id: string; action: "open"; viewport: "wide" | "c
 type EntryStop = "entry_denied" | "entry_challenge" | "entry_rate_limited" | "unexpected_location" | "entry_unavailable";
 export type BrowserStatus = EntryStop | "recheck_available" | "inventory_ready" | "configuration_mismatch" | "identity_unconfirmed" | "operator" | "handed_off" | "closed" | "blocked" | "busy" | "unavailable"
   | "sign_in_incomplete" | "account_mismatch" | "unsupported_sign_in";
-export type BrowserReply = { status: BrowserStatus; frame?: string; inputAllowed?: boolean; width?: number; height?: number };
+export type BrowserReply = { status: BrowserStatus; frame?: string; inputAllowed?: boolean; verificationRequired?: true; width?: number; height?: number };
 // Private callback, never part of the browser request. There is no input or frame
 // channel for the saved-login operation, including while a view is reconnecting.
 export type PrivateSignIn = {
@@ -31,6 +31,7 @@ const origin = new URL(EMERSON_SIGN_IN).origin;
 const operatorPaths = new Set(["/login", "/login/", "/", "/shop", "/shop/"]);
 const loginPath = (url: URL) => url.pathname === "/login" || url.pathname === "/login/";
 const blockedText = /verify (?:that )?you are human|you have been blocked|access (?:has been )?denied|captcha (?:required|challenge)|just a moment/i;
+const refusalText = /you have been blocked|access (?:has been )?denied/i;
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value && typeof value === "object" && !Array.isArray(value));
 
@@ -60,7 +61,7 @@ type BrowserInputKey = typeof attendedBrowserKeys[number];
 
 type OperatorSession = {
   id: string; browser: Browser; page: Page; viewport: typeof attendedViewport; expired: boolean; refused: boolean;
-  entryStop?: EntryStop; privateLogin: boolean; unsupported: boolean; checking: boolean; cleanup: () => Promise<void>;
+  entryStop?: EntryStop; privateLogin: boolean; operatorVerification: boolean; unsupported: boolean; checking: boolean; cleanup: () => Promise<void>;
 };
 
 export class EmersonAttendedBrowser {
@@ -99,7 +100,7 @@ export class EmersonAttendedBrowser {
       if (request.action === "close") { await this.#close(session); return { status: "closed" }; }
       if (await this.#denied(session)) return this.#stop(session);
       if (request.action === "handoff") {
-        if (loginPath(new URL(session.page.url()))) return { status: "sign_in_incomplete" };
+        if (session.operatorVerification || loginPath(new URL(session.page.url()))) return { status: "sign_in_incomplete" };
         return await this.#handoff(session);
       }
       if (request.action === "input" && loginPath(new URL(session.page.url()))) {
@@ -110,7 +111,7 @@ export class EmersonAttendedBrowser {
         }
         else if (input.kind === "key") await session.page.keyboard.press(input.key);
         else if (input.kind === "scroll") await session.page.mouse.wheel(0, input.direction === "down" ? 448 : -448);
-        else await session.page.keyboard.insertText(input.text);
+        else if (!session.operatorVerification) await session.page.keyboard.insertText(input.text);
       }
       return await this.#frame(session);
     } catch {
@@ -227,6 +228,15 @@ export class EmersonAttendedBrowser {
         const firstLogin = initialDocument && mainDocument && request.method() === "GET" &&
           loginPath(new URL(response.url()));
         if (mainDocument && ![301,302,303,307,308].includes(code)) initialDocument = false;
+        // An operator can complete a verification page served on the same
+        // sign-in navigation. A saved login never opens this input channel.
+        const operatorLoginDocument = !login && (firstLogin || session.operatorVerification) &&
+          mainDocument && request.method() === "GET" && loginPath(new URL(response.url()));
+        if (operatorLoginDocument && cause === "entry_challenge") {
+          session.operatorVerification = true;
+          return;
+        }
+        if (operatorLoginDocument && response.ok()) session.operatorVerification = false;
         // A later failed form POST or iframe can stop the browser, but does
         // not prove that access was denied before the form appeared.
         if (cause) {
@@ -242,7 +252,8 @@ export class EmersonAttendedBrowser {
         page.off("response", onResponse);
         await (login ? context : page).unroute("**/*", guard).catch(() => undefined);
       };
-      const session: OperatorSession = { id, browser, page, viewport, refused: false, expired: false, privateLogin: !!login, unsupported: false, checking: false, cleanup };
+      const session: OperatorSession = { id, browser, page, viewport, refused: false, expired: false, privateLogin: !!login,
+        operatorVerification: false, unsupported: false, checking: false, cleanup };
       const timer = setTimeout(() => {
         session.expired = true;
         void this.#close(session);
@@ -273,7 +284,7 @@ export class EmersonAttendedBrowser {
         return await this.#handoff(session);
       }
       const first = await page.goto(EMERSON_SIGN_IN, { waitUntil: "domcontentloaded", timeout: 25_000 });
-      if (!first?.ok() && !session.refused) session.entryStop ??= "entry_unavailable";
+      if (!first?.ok() && !session.refused && !session.operatorVerification) session.entryStop ??= "entry_unavailable";
       return await this.#frame(session);
     } catch {
       if (this.#session?.id === id && this.#session.entryStop) return await this.#stop(this.#session);
@@ -298,6 +309,8 @@ export class EmersonAttendedBrowser {
     }
     const heading = await session.page.title();
     const body = await session.page.locator("body").innerText({ timeout: 1800 }).catch(() => "");
+    if (session.entryStop || session.refused || session.expired || session.unsupported) return true;
+    if (session.operatorVerification && loginPath(url)) return refusalText.test(heading) || refusalText.test(body);
     if (blockedText.test(heading) || blockedText.test(body) ||
       await session.page.locator('iframe[src*="/cdn-cgi/challenge-platform/"]').first().isVisible()) return true;
     return Boolean(session.entryStop || session.refused || session.expired || session.unsupported);
@@ -310,6 +323,7 @@ export class EmersonAttendedBrowser {
     // The sign-in form can navigate or be challenged while a frame is being captured.
     if (this.#session !== session || await this.#denied(session)) return this.#stop(session);
     return { status: "operator", frame: frame.toString("base64"), inputAllowed: loginPath(new URL(session.page.url())),
+      ...(session.operatorVerification ? { verificationRequired: true } : {}),
       width: session.viewport.width, height: session.viewport.height };
   }
 

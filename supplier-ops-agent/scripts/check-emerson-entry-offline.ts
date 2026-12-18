@@ -1,5 +1,7 @@
-import { chromium } from "playwright";
+import { chromium, type Browser } from "playwright";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { EmersonAttendedBrowser } from "../src/suppliers/emerson-attended-browser.ts";
 import { readEmersonEntry, EMERSON_SIGN_IN, projectEmersonEntry } from "../src/suppliers/emerson-public-login-observer.ts";
 const browser=await chromium.launch({executablePath:process.env.CHROMIUM_BIN, headless:true, args:["--host-resolver-rules=MAP * ~NOTFOUND","--disable-background-networking"]});
 const form='<input type="email"><input type="password"><button>Sign in</button>';
@@ -36,4 +38,77 @@ try {
    console.log({width,status,kind,reads,writes,ignored});
  }
  assert.equal(projectEmersonEntry({status:403,kind:"sign_in_form",responder:"unspecified",redirected:false}).kind,"no_document");
+ for (const viewport of ["wide", "compact"] as const) {
+   let confirmCalls = 0;
+   let documents = 0;
+   let hardRefusal = false;
+   let operatorPage: import("playwright").Page | undefined;
+   const launch = async () => {
+     const context = await browser.newContext({offline:true, serviceWorkers:"block"});
+     await context.route("**/*", async route => {
+       if (route.request().url() !== EMERSON_SIGN_IN || route.request().method() !== "GET") return route.abort();
+       documents++;
+       const first = documents === 1;
+       const entry = hardRefusal ? '<h1>Access denied</h1>'
+         : '<h1>Verify you are human</h1><button onclick="location.reload()">Continue fixture</button>';
+       return route.fulfill({
+         status:first ? 403 : 200, contentType:"text/html",
+         headers:first && !hardRefusal ? {"cf-mitigated":"challenge"} : {},
+         body:first ? entry : form,
+       });
+     });
+     return {
+       newContext:async () => ({
+         newPage:async () => (operatorPage = await context.newPage()),
+         on:context.on.bind(context),
+         route:context.route.bind(context),
+         unroute:context.unroute.bind(context),
+       }),
+       close:async () => context.close(),
+     } as unknown as Browser;
+   };
+   const control = new EmersonAttendedBrowser(launch,()=>true,()=>{},async()=>{
+     confirmCalls++;
+     return "blocked";
+   });
+   const id = randomUUID();
+   try {
+     const open = await control.handle({id,action:"open",viewport});
+     assert.equal(open.status,"operator");
+     assert.equal(open.inputAllowed,true);
+     assert.equal(open.verificationRequired,true);
+     assert.equal(open.width,viewport === "wide" ? 960 : 420);
+     assert.ok(open.frame);
+     assert.deepEqual(await control.handle({id,action:"handoff"}),{status:"sign_in_incomplete"});
+     assert.deepEqual(await control.handle({id:randomUUID(),action:"view"}),{status:"closed"});
+     assert.equal(documents,1);
+     assert.equal(confirmCalls,0);
+     await operatorPage!.getByRole("button",{name:"Continue fixture"}).focus();
+     await control.handle({id,action:"input",input:{kind:"key",key:"Space"}});
+     await operatorPage!.locator("input[type=email]").waitFor();
+     const formView = await control.handle({id,action:"view"});
+     assert.equal(formView.status,"operator");
+     assert.equal(formView.verificationRequired,undefined);
+     assert.equal(formView.inputAllowed,true);
+     assert.equal(documents,2);
+     assert.equal(confirmCalls,0);
+     console.log({viewport, operatorVerification:true, normalForm:true, prematureHandoff:false});
+   } finally {
+     await control.handle({id,action:"close"});
+   }
+   hardRefusal = true;
+   documents = 0;
+   assert.deepEqual(await control.handle({id:randomUUID(),action:"open",viewport}),{status:"entry_denied"});
+   assert.equal(documents,1);
+   hardRefusal = false;
+   documents = 0;
+   const saved = await control.handle({id:randomUUID(),action:"saved"}, async (_browser,page,gate) => {
+     await page.goto(EMERSON_SIGN_IN);
+     assert.equal(await gate.denied(),true);
+     return "blocked";
+   });
+   assert.deepEqual(saved,{status:"entry_challenge"});
+   assert.equal(documents,1);
+   assert.equal(confirmCalls,0);
+ }
 } finally {await browser.close()}
