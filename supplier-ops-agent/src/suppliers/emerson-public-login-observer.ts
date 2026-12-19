@@ -22,10 +22,10 @@ export type EmersonPublicLoginObservation = { protocolVersion: typeof PROTOCOL; 
 const unavailable = (reason: Reason, screenshotErrorCategory?: ScreenshotErrorCategory): EmersonPublicLoginObservation => ({ protocolVersion: PROTOCOL, observedAt: new Date().toISOString(),
   status: "unavailable", reason, ...(screenshotErrorCategory ? { screenshotErrorCategory } : {}), ...NO_AUTHORITY });
 
-async function bounded<T>(operation: Promise<T>, timeout = 15_000): Promise<T> {
+export async function withBrowserDeadline<T>(operation: Promise<T>, timeout = 15_000): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try { return await Promise.race([operation, new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(Object.assign(new Error("public observation deadline"), { name: "TimeoutError" })), timeout);
+    timer = setTimeout(() => reject(Object.assign(new Error("Browser operation deadline"), { name: "TimeoutError" })), timeout);
   })]); } finally { clearTimeout(timer); }
 }
 function screenshotError(error: unknown): ScreenshotErrorCategory {
@@ -87,17 +87,17 @@ export async function observePublicEmersonLogin(options: { launchBrowser?: () =>
     await page.waitForTimeout(45_000); // Observe late public consent UI without causing any interaction.
     if (!emersonPublicLoginRequestAllowed(page.url(), "GET", true) || unexpectedNavigation) return unavailable("unexpected_navigation");
     reason = "screenshot_unavailable";
-    session = await bounded(context.newCDPSession(page));
+    session = await withBrowserDeadline(context.newCDPSession(page));
     let screenshot: PublicImage | undefined, accessibility: PublicCaption[] | undefined;
     try {
       // Browser-protocol capture avoids Playwright's page/font/animation readiness work.
-      const capture = await bounded(session.send("Page.captureScreenshot", { format: "png", fromSurface: true,
+      const capture = await withBrowserDeadline(session.send("Page.captureScreenshot", { format: "png", fromSurface: true,
         captureBeyondViewport: false, clip: { x: 0, y: 0, width: WIDTH, height: HEIGHT, scale: 1 } }));
       screenshot = publicImage(capture.data);
       if (!screenshot) screenshotErrorCategory = capture.data.length > PUBLIC_LOGIN_IMAGE_LIMIT ? "image_too_large" : "invalid_image";
     } catch (error) { screenshotErrorCategory = screenshotError(error); }
     // Capture public captions even with a good image; AX values/properties/IDs never leave this anonymous context.
-    try { accessibility = publicCaptions((await bounded(session.send("Accessibility.getFullAXTree"))).nodes); } catch { /* Image can still provide evidence. */ }
+    try { accessibility = publicCaptions((await withBrowserDeadline(session.send("Accessibility.getFullAXTree"))).nodes); } catch { /* Image can still provide evidence. */ }
     if (!emersonPublicLoginRequestAllowed(page.url(), "GET", true) || unexpectedNavigation) return unavailable("unexpected_navigation");
     if (!screenshot && !accessibility?.length) return unavailable(screenshotErrorCategory === "image_too_large" ? "image_too_large" : "screenshot_unavailable", screenshotErrorCategory);
     return projectPublicLoginObservation({ protocolVersion: PROTOCOL, observedAt: new Date().toISOString(), status: "observed", pageKind: "login",
@@ -106,7 +106,7 @@ export async function observePublicEmersonLogin(options: { launchBrowser?: () =>
   } catch (error) { return unavailable(unexpectedNavigation ? "unexpected_navigation" : reason,
     reason === "screenshot_unavailable" ? screenshotErrorCategory ?? screenshotError(error) : undefined); }
   finally {
-    if (session) await bounded(session.detach(), 2_000).catch(() => undefined);
+    if (session) await withBrowserDeadline(session.detach(), 2_000).catch(() => undefined);
     await browser.close().catch(() => undefined);
   }
 }

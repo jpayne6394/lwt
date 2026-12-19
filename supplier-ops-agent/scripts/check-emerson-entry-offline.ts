@@ -43,14 +43,20 @@ try {
    let documents = 0;
    let hardRefusal = false;
    let operatorPage: import("playwright").Page | undefined;
+   let releaseFont: (() => void) | undefined;
    const launch = async () => {
      const context = await browser.newContext({offline:true, serviceWorkers:"block"});
      await context.route("**/*", async route => {
+       if (route.request().url() === new URL("/verification-fixture.woff2", EMERSON_SIGN_IN).href) {
+         await new Promise<void>(resolve => { releaseFont = resolve; });
+         return route.abort().catch(() => undefined);
+       }
        if (route.request().url() !== EMERSON_SIGN_IN || route.request().method() !== "GET") return route.abort();
        documents++;
        const first = documents === 1;
        const entry = hardRefusal ? '<h1>Access denied</h1>'
-         : '<h1>Verify you are human</h1><button onclick="location.reload()">Continue fixture</button>';
+         : '<style>@font-face{font-family:pending;src:url(/verification-fixture.woff2)} h1{font-family:pending,sans-serif}</style>' +
+           '<h1>Verify you are human</h1><button onclick="location.reload()">Continue fixture</button>';
        return route.fulfill({
          status:first ? 403 : 200, contentType:"text/html",
          headers:first && !hardRefusal ? {"cf-mitigated":"challenge"} : {},
@@ -78,7 +84,9 @@ try {
      assert.equal(open.inputAllowed,true);
      assert.equal(open.verificationRequired,true);
      assert.equal(open.width,viewport === "wide" ? 960 : 420);
-     assert.ok(open.frame);
+     assert.match(open.frame ?? "", /^\/9j\//);
+     assert.equal(await operatorPage!.evaluate(() => document.fonts.status), "loading");
+     releaseFont?.();
      assert.deepEqual(await control.handle({id,action:"handoff"}),{status:"sign_in_incomplete"});
      assert.deepEqual(await control.handle({id:randomUUID(),action:"view"}),{status:"closed"});
      assert.equal(documents,1);
@@ -94,6 +102,7 @@ try {
      assert.equal(confirmCalls,0);
      console.log({viewport, operatorVerification:true, normalForm:true, prematureHandoff:false});
    } finally {
+     releaseFont?.();
      await control.handle({id,action:"close"});
    }
    hardRefusal = true;
@@ -108,6 +117,7 @@ try {
      return "blocked";
    });
    assert.deepEqual(saved,{status:"entry_challenge"});
+   releaseFont?.();
    assert.equal(documents,1);
    assert.equal(confirmCalls,0);
  }

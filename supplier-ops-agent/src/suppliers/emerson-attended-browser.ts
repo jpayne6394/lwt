@@ -1,6 +1,6 @@
 import type { Browser, Page, Route } from "playwright";
 import { classifyEmersonCartRequest } from "./emerson-cart-policy.ts";
-import { EMERSON_SIGN_IN } from "./emerson-public-login-observer.ts";
+import { EMERSON_SIGN_IN, withBrowserDeadline } from "./emerson-public-login-observer.ts";
 
 export const attendedViewport = { width: 960, height: 640 };
 const compactViewport = { width: 420, height: 640 };
@@ -61,8 +61,23 @@ type BrowserInputKey = typeof attendedBrowserKeys[number];
 
 type OperatorSession = {
   id: string; browser: Browser; page: Page; viewport: typeof attendedViewport; expired: boolean; refused: boolean;
-  entryStop?: EntryStop; privateLogin: boolean; operatorVerification: boolean; unsupported: boolean; checking: boolean; cleanup: () => Promise<void>;
+  entryStop?: EntryStop; privateLogin: boolean; operatorVerification: boolean; receivedText: boolean;
+  unsupported: boolean; checking: boolean; cleanup: () => Promise<void>;
 };
+
+async function verificationPreview(page: Page): Promise<string> {
+  const session = await withBrowserDeadline(page.context().newCDPSession(page), 2500);
+  try {
+    // Capture the rendered viewport without waiting for the interstitial's
+    // resources. It remains an ordinary supplier page under operator control.
+    const { data } = await withBrowserDeadline(session.send("Page.captureScreenshot", {
+      format: "jpeg", quality: 65, fromSurface: true, captureBeyondViewport: false, optimizeForSpeed: true,
+    }), 9_000);
+    return data;
+  } finally {
+    await withBrowserDeadline(session.detach(), 1500).catch(() => undefined);
+  }
+}
 
 export class EmersonAttendedBrowser {
   #session?: OperatorSession;
@@ -111,7 +126,10 @@ export class EmersonAttendedBrowser {
         }
         else if (input.kind === "key") await session.page.keyboard.press(input.key);
         else if (input.kind === "scroll") await session.page.mouse.wheel(0, input.direction === "down" ? 448 : -448);
-        else if (!session.operatorVerification) await session.page.keyboard.insertText(input.text);
+        else if (!session.operatorVerification) {
+          session.receivedText = true;
+          await session.page.keyboard.insertText(input.text);
+        }
       }
       return await this.#frame(session);
     } catch {
@@ -151,7 +169,7 @@ export class EmersonAttendedBrowser {
     try {
       browser = await this.#launch();
       stage = "context";
-      const context = await browser.newContext({ viewport, serviceWorkers: "block", acceptDownloads: false });
+      const context = await browser.newContext({ viewport, deviceScaleFactor: 1, serviceWorkers: "block", acceptDownloads: false });
       const page = await context.newPage();
       await page.setViewportSize(viewport);
       let grant: Parameters<PrivateSignIn["allowSubmit"]>[0] | undefined;
@@ -255,7 +273,7 @@ export class EmersonAttendedBrowser {
         await (login ? context : page).unroute("**/*", guard).catch(() => undefined);
       };
       const session: OperatorSession = { id, browser, page, viewport, refused: false, expired: false, privateLogin: !!login,
-        operatorVerification: false, unsupported: false, checking: false, cleanup };
+        operatorVerification: false, receivedText: false, unsupported: false, checking: false, cleanup };
       const timer = setTimeout(() => {
         session.expired = true;
         void this.#close(session);
@@ -327,12 +345,19 @@ export class EmersonAttendedBrowser {
 
   async #frame(session: OperatorSession): Promise<BrowserReply> {
     if (await this.#denied(session)) return this.#stop(session);
-    const frame = await session.page.screenshot({ type: "jpeg", quality: 70,
-      timeout: session.operatorVerification ? 9000 : 3000,
-      mask: [session.page.locator('input[type="password"]')], maskColor: "#e6ecf3" });
+    // Direct preview is confined to a verification page in the fresh browser
+    // before any text entry. All credential-entry views retain password masking.
+    const preview = session.operatorVerification && !session.receivedText;
+    let frame = preview ? await verificationPreview(session.page) : undefined;
+    if (!frame || !session.operatorVerification) {
+      const masked = await session.page.screenshot({ type: "jpeg", quality: 70,
+        timeout: session.operatorVerification ? 9000 : 3000,
+        mask: [session.page.locator('input[type="password"]')], maskColor: "#e6ecf3" });
+      frame = masked.toString("base64");
+    }
     // The sign-in form can navigate or be challenged while a frame is being captured.
     if (this.#session !== session || await this.#denied(session)) return this.#stop(session);
-    return { status: "operator", frame: frame.toString("base64"), inputAllowed: loginPath(new URL(session.page.url())),
+    return { status: "operator", frame, inputAllowed: loginPath(new URL(session.page.url())),
       ...(session.operatorVerification ? { verificationRequired: true } : {}),
       width: session.viewport.width, height: session.viewport.height };
   }
