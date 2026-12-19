@@ -44,12 +44,16 @@ try {
    let hardRefusal = false;
    let operatorPage: import("playwright").Page | undefined;
    let releaseFont: (() => void) | undefined;
+   let releaseFrame: (() => void) | undefined;
    const launch = async () => {
      const context = await browser.newContext({offline:true, serviceWorkers:"block"});
      await context.route("**/*", async route => {
        if (route.request().url() === new URL("/verification-fixture.woff2", EMERSON_SIGN_IN).href) {
          await new Promise<void>(resolve => { releaseFont = resolve; });
          return route.abort().catch(() => undefined);
+       }
+       if (route.request().url() === new URL("/shop", EMERSON_SIGN_IN).href && route.request().method() === "GET") {
+         return route.fulfill({ contentType:"text/html", body:"<h1>Signed-in storefront fixture</h1>" });
        }
        if (route.request().url() !== EMERSON_SIGN_IN || route.request().method() !== "GET") return route.abort();
        documents++;
@@ -75,7 +79,7 @@ try {
    };
    const control = new EmersonAttendedBrowser(launch,()=>true,()=>{},async()=>{
      confirmCalls++;
-     return "blocked";
+     return "handed_off";
    });
    const id = randomUUID();
    try {
@@ -100,10 +104,32 @@ try {
      assert.equal(formView.inputAllowed,true);
      assert.equal(documents,2);
      assert.equal(confirmCalls,0);
-     console.log({viewport, operatorVerification:true, normalForm:true, prematureHandoff:false});
+     await operatorPage!.goto(new URL("/shop", EMERSON_SIGN_IN).href);
+     const capture = operatorPage!.screenshot.bind(operatorPage!);
+     let markCapture!: () => void;
+     const capturing = new Promise<void>(resolve => { markCapture = resolve; });
+     const delayed = new Promise<void>(resolve => { releaseFrame = resolve; });
+     operatorPage!.screenshot = async options => {
+       markCapture();
+       await delayed;
+       if (viewport === "compact") throw Object.assign(new Error("fixture capture timeout"), { name:"TimeoutError" });
+       return capture(options);
+     };
+     const currentView = control.handle({id,action:"view"});
+     await capturing;
+     const handoff = control.handle({id,action:"handoff"});
+     assert.equal(confirmCalls,0);
+     releaseFrame?.();
+     assert.equal((await currentView).status, viewport === "compact" ? "busy" : "operator");
+     assert.deepEqual(await handoff,{status:"handed_off"});
+     assert.equal(confirmCalls,1);
+     confirmCalls = 0;
+     console.log({viewport, operatorVerification:true, normalForm:true, slowFrameHandoff:true, prematureHandoff:false});
    } finally {
+     releaseFrame?.();
      releaseFont?.();
      await control.handle({id,action:"close"});
+     await operatorPage?.context().close();
    }
    hardRefusal = true;
    documents = 0;

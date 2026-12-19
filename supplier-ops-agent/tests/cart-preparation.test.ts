@@ -48,6 +48,7 @@ test("one-item review waits for account verification and status reads cannot rep
   const checkId = "77777777-2222-4444-8888-555555555555";
   const handoff = { id, owner, checkId, action: "handoff_review" };
   const status = { id, action: "review_status" };
+  const latest = { id: owner, action: "review_latest" };
   let verified = 0, prepared = 0;
   let complete!: () => void;
   const verify = new Promise<void>(resolve => { complete = resolve; });
@@ -68,11 +69,15 @@ test("one-item review waits for account verification and status reads cannot rep
       method: "POST", headers: { authorization: "Bearer " + auth, "content-type": "application/json" }, body: JSON.stringify(body),
     });
     assert.deepEqual(await (await send(status)).json(), { status: "review_missing" });
+    assert.deepEqual(await (await send(latest)).json(), { status: "review_missing" });
     assert.equal((await send(handoff, read)).status, 401);
     assert.equal((await send({ id, action: handoff.action })).status, 400);
     assert.equal((await send({ ...handoff, quantity: 2 })).status, 400);
     try {
       assert.deepEqual(await (await send(handoff)).json(), { status: "review_running" });
+      assert.deepEqual(await (await send(latest)).json(), { status: "review_running" });
+      assert.deepEqual(await (await send({ ...latest, id: other })).json(), { status: "review_missing" });
+      assert.deepEqual(await (await send({ id, action: "view" })).json(), { status: "busy" });
       assert.deepEqual(await (await send({ ...handoff, id: other })).json(), { status: "busy" });
       assert.deepEqual(await (await send(handoff)).json(), { status: "review_running" });
       assert.deepEqual(await (await send(status)).json(), { status: "review_running" });
@@ -81,13 +86,16 @@ test("one-item review waits for account verification and status reads cannot rep
     const done = await (await send(status)).json();
     assert.equal(done.status, "review_complete");
     assert.equal(done.accountVerified, true);
+    assert.equal(done.accountCheck, "handed_off");
     assert.deepEqual(done.result, { stock: "in_stock", cart: "one_verified", outcome: "prepared" });
     assert.deepEqual(await (await send(handoff)).json(), done);
+    assert.deepEqual(await (await send(latest)).json(), done);
     assert.deepEqual([verified, prepared], [1, 1]);
     assert.deepEqual(await (await send({ ...handoff, id: other })).json(), { status: "review_running" });
     const denied = await (await send({ ...status, id: other })).json();
     assert.equal(denied.status, "review_complete");
     assert.equal(denied.accountVerified, false);
+    assert.equal(denied.accountCheck, "account_mismatch");
     assert.equal(denied.result.outcome, "held");
     assert.deepEqual([verified, prepared], [2, 1]);
   });

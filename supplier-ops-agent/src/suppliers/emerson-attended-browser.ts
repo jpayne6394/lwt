@@ -83,6 +83,7 @@ export class EmersonAttendedBrowser {
   #session?: OperatorSession;
   #opening?: string;
   #busy = false;
+  #viewFinished?: Promise<void>;
   readonly #launch: () => Promise<Browser>;
   readonly #reserve: () => boolean;
   readonly #release: () => void;
@@ -93,7 +94,7 @@ export class EmersonAttendedBrowser {
     reserve: () => boolean,
     release: () => void,
     confirm: Confirm,
-    durationMs = 180_000,
+    durationMs = 300_000,
   ) {
     this.#launch = launch;
     this.#reserve = reserve;
@@ -109,8 +110,16 @@ export class EmersonAttendedBrowser {
     if (this.#opening === request.id) return { status: "busy" };
     const session = this.#session;
     if (!session || request.id !== session.id) return { status: "closed" };
+    // A passive screenshot already in progress can finish before the handoff.
+    // A different input operation or another handoff still has exclusive control.
+    if (request.action === "handoff" && this.#viewFinished) await this.#viewFinished;
+    if (this.#session !== session) return { status: "closed" };
     if (this.#busy) return { status: "busy" };
     this.#busy = true;
+    let finishView: (() => void) | undefined;
+    if (request.action === "view") {
+      this.#viewFinished = new Promise<void>(resolve => { finishView = resolve; });
+    }
     try {
       if (request.action === "close") { await this.#close(session); return { status: "closed" }; }
       if (await this.#denied(session)) return this.#stop(session);
@@ -132,10 +141,19 @@ export class EmersonAttendedBrowser {
         }
       }
       return await this.#frame(session);
-    } catch {
+    } catch (error) {
+      if (request.action === "view" && error instanceof Error && error.name === "TimeoutError" &&
+          this.#session === session && !session.expired && !session.refused && !session.entryStop &&
+          !session.page.isClosed()) return { status: "busy" };
       await this.#close(session);
       return { status: "unavailable" };
-    } finally { this.#busy = false; }
+    } finally {
+      this.#busy = false;
+      if (finishView) {
+        this.#viewFinished = undefined;
+        finishView();
+      }
+    }
   }
 
   async #handoff(session: OperatorSession): Promise<BrowserReply> {
