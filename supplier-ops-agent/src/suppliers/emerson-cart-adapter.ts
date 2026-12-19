@@ -217,6 +217,17 @@ async function selectEmersonVariant(page: Page, href: string, item: { supplierSk
 }
 
 const unavailableLabel = emersonStockLabels.negative;
+type ReviewStock = "in_stock" | "out_of_stock" | "unconfirmed";
+
+async function readVisibleStock(primary: Locator): Promise<ReviewStock> {
+  const text = await primary.innerText({ timeout: 2_000 });
+  const positive = emersonStockLabels.positive.test(text);
+  const negative = unavailableLabel.test(text);
+  if (positive === negative || await primary.evaluate(el =>
+    !!el.closest('[aria-busy="true"]') || !!el.querySelector('[aria-busy="true"]')) ||
+    await primary.innerText({ timeout: 2_000 }) !== text) return "unconfirmed";
+  return positive ? "in_stock" : "out_of_stock";
+}
 
 /** Exact search may return the default pack. Never copy its price or count. */
 export async function readEmersonPackStock(page: Page, parent: string, sku: string, parentCode = "DY0001"): Promise<Record<string,unknown> | null> {
@@ -234,16 +245,13 @@ export async function readEmersonPackStock(page: Page, parent: string, sku: stri
     const selected = packButtons(primary);
     const packageHint = pack || (await selected.count() === 1 && await visible(selected) ? (await selected.innerText()).trim() : "");
     const title = await detailTitle(primary);
-    const text = await primary.innerText({ timeout: 2_000 });
+    const stock = await readVisibleStock(primary);
     const add = primary.getByRole("button", { name: "Add to cart", exact: true });
     const enabled = await visible(add) && await add.isEnabled() && (await add.getAttribute("aria-disabled")) !== "true";
     await assertBuildPage(page);
     if (!title || !packageHint || await readCode() !== sku || !await selectedPack(primary, packageHint)) return null;
     // Confirm the label belongs to the selected pack and survived the variant update.
-    const yes = emersonStockLabels.positive.test(text), no = unavailableLabel.test(text);
-    const unstable = await primary.evaluate(el => !!el.closest('[aria-busy="true"]') || !!el.querySelector('[aria-busy="true"]'))
-      || await primary.innerText({ timeout: 2_000 }) !== text;
-    const available = unstable || yes === no ? undefined : no ? false : enabled ? true : undefined;
+    const available = stock === "out_of_stock" ? false : stock === "in_stock" && enabled ? true : undefined;
     return { sku, title: title.toLowerCase().includes(packageHint.toLowerCase()) ? title : title + " (" + packageHint + ")", available };
   } catch (error) {
     if (error instanceof CartStop) {
@@ -256,8 +264,11 @@ export async function readEmersonPackStock(page: Page, parent: string, sku: stri
   }
 }
 
-async function checkExactEmersonItem(page: Page, item: SupplierCartPrepareCommand["items"][number], expectedTotal: number, adding=false) {
-  const { primary, readCode, pack } = await openExactEmersonProduct(page, item);
+type SelectedEmersonProduct = Awaited<ReturnType<typeof selectEmersonVariant>>;
+
+async function checkExactEmersonItem(page: Page, item: SupplierCartPrepareCommand["items"][number], expectedTotal: number,
+  adding = false, selected?: SelectedEmersonProduct) {
+  const { primary, readCode, pack } = selected ?? await openExactEmersonProduct(page, item);
   const quantity = primary.getByRole("spinbutton", { name: "Quantity selector", exact: true });
   const field = primary.locator('input[data-testid="aviary-quantity-selector-input"]');
   if (await quantity.count() !== 1 || await field.count() !== 1) throw new CartStop("quantity_unavailable");
@@ -305,8 +316,9 @@ async function checkExactEmersonItem(page: Page, item: SupplierCartPrepareComman
   return add;
 }
 
-async function addExactEmersonItem(page: Page, item: SupplierCartPrepareCommand["items"][number], expectedTotal: number, beforeMutation: () => void | Promise<void>) {
-  const add = await checkExactEmersonItem(page, item, expectedTotal,true);
+async function addExactEmersonItem(page: Page, item: SupplierCartPrepareCommand["items"][number], expectedTotal: number,
+  beforeMutation: () => void | Promise<void>, selected?: SelectedEmersonProduct) {
+  const add = await checkExactEmersonItem(page, item, expectedTotal, true, selected);
   await beforeMutation(); // Timeout after this point cannot safely be retried, even if the response was lost.
   permitCartEdit(page, "add");
   await add.click({ timeout: 10_000, noWaitAfter: true });
@@ -540,7 +552,7 @@ async function openEmersonCartPage(page: Page, cartOnly: boolean, session?: Brow
   return page;
 }
 
-async function verifyEmptyEmersonCart(page: Page) {
+async function verifyEmptyEmersonCart(page: Page, closeDrawer = false) {
   // Account details and cart contents load independently on the same storefront.
   await page.getByRole("button", { name: /^Cart\s*\(\d+\)$/ }).waitFor({ state: "visible", timeout: 20_000 })
     .catch(() => { throw new CartStop("cart_not_verified"); });
@@ -567,9 +579,75 @@ async function verifyEmptyEmersonCart(page: Page) {
     if (!await visible(emptyCart)) throw new CartStop("cart_not_verified");
   }
   await assertCartReady(page, emptyCart);
+  if (closeDrawer && await visible(empty)) {
+    await page.keyboard.press("Escape");
+    await empty.waitFor({ state: "hidden", timeout: 3_000 })
+      .catch(() => { throw new CartStop("cart_not_verified"); });
+  }
 }
 
 const testItem = { supplierSku: "DY0007", packageHint: "300 tablets", quantity: 1 };
+const reviewProductPath = "/products/detail/BodyHealth/perfectamino-tablets/U3ByZWU6OlByb2R1Y3QtOTMwODc%3D/DY0007";
+export type EmersonReviewResult = {
+  stock: ReviewStock;
+  cart: "empty" | "occupied" | "one_verified" | "unconfirmed";
+  outcome: "prepared" | "held" | "uncertain";
+  verificationRequired?: true;
+};
+
+/** A single explicit review request on the operator's already verified tab. */
+export async function prepareSignedInEmersonReview(page: Page, session: BrowserSession): Promise<EmersonReviewResult> {
+  let stock: ReviewStock = "unconfirmed";
+  let cart: EmersonReviewResult["cart"] = "unconfirmed";
+  let attemptedAdd = false;
+  try {
+    // Cart-only policy prohibits shipping navigation and changes. This flow
+    // issues at most one Add grant and never issues a removal grant.
+    await openEmersonCartPage(page, true, session);
+    const product = await selectEmersonVariant(page, new URL(reviewProductPath, page.url()).href, testItem, testItem.supplierSku);
+    stock = await readVisibleStock(product.primary);
+    if (await product.readCode() !== testItem.supplierSku || !await selectedPack(product.primary, testItem.packageHint))
+      return { stock: "unconfirmed", cart, outcome: "held" };
+    await verifyEmptyEmersonCart(page, true);
+    cart = "empty";
+    if (stock !== "in_stock") return { stock, cart, outcome: "held" };
+    try {
+      await addExactEmersonItem(page, testItem, 1, async () => {
+        stock = await readVisibleStock(product.primary);
+        if (stock !== "in_stock") throw new CartStop("quantity_unavailable");
+        if (await product.readCode() !== testItem.supplierSku || !await selectedPack(product.primary, testItem.packageHint)) {
+          stock = "unconfirmed";
+          throw new CartStop("variant_mismatch");
+        }
+        const emptyHeader = page.getByRole("button", { name: /^Cart\s*\(0\)$/ });
+        if (!await visible(emptyHeader)) throw new CartStop("unexpected_existing_cart");
+        await assertCartReady(page, emptyHeader);
+        attemptedAdd = true;
+      }, product);
+    } catch (error) {
+      if (!attemptedAdd) throw error;
+      // An interrupted Add is reconciled by reading the cart, never repeating it.
+      await assertBuildPage(page);
+    }
+    const summary = new URL("/checkout", page.url()).href; // Emerson's View cart document.
+    for (let read = 0; read < 2; read++) {
+      await navigate(page, summary);
+      await page.getByRole("spinbutton", { name: "Item quantity widget", exact: true }).first()
+        .waitFor({ state: "visible", timeout: 15_000 });
+      if (!emersonCartItemsMatch(await readEmersonCartItems(page), [testItem]))
+        return { stock, cart: "unconfirmed", outcome: "uncertain" };
+    }
+    return { stock, cart: "one_verified", outcome: "prepared" };
+  } catch (error) {
+    if (attemptedAdd) return { stock, cart: "unconfirmed", outcome: "uncertain" };
+    if (error instanceof CartStop && error.reason === "unexpected_existing_cart") cart = "occupied";
+    else if (error instanceof CartStop && error.reason === "cart_not_verified") cart = "unconfirmed";
+    if (error instanceof CartStop && (error.reason === "verification_required" || error.reason === "two_factor_required"))
+      return { stock, cart: "unconfirmed", outcome: "held", verificationRequired: true };
+    return { stock, cart, outcome: "held" };
+  }
+}
+
 export type CurrentEmersonCart = "cart_empty_now" | "existing_cart" | "cart_unconfirmed" | "challenge_required" | "mfa_required";
 
 /**

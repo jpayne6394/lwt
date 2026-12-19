@@ -384,6 +384,20 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     });
   }
 
+  async prepareAttendedReview(): Promise<import("./emerson-cart-adapter.ts").EmersonReviewResult> {
+    const held = { stock: "unconfirmed", cart: "unconfirmed", outcome: "held" } as const;
+    if (this.#accountTail || !this.#attendedOnly || !this.ordersSessionUsable()) return held;
+    return this.#ordered(async () => {
+      const { prepareSignedInEmersonReview } = await import("./emerson-cart-adapter.ts");
+      return this.#withShop(async page => {
+        if (!page) return held;
+        const result = await prepareSignedInEmersonReview(page, this.#cartSession());
+        if (result.verificationRequired) this.#rememberRefusal("verification_required");
+        return result;
+      });
+    }, () => held);
+  }
+
   async prepareCart(command: SupplierCartPrepareCommand): Promise<SupplierCartPrepareReceipt> {
     if (this.#attending) return cartPrepareReceipt(command, "blocked", "worker_unavailable");
     return this.#ordered(() => this.#prepareOrdered(command), () => cartPrepareReceipt(command,"blocked","worker_unavailable"));

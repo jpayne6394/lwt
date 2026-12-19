@@ -1,8 +1,8 @@
 /** Offline browser exercises. The real context guard receives every request, but
  * fetch and continue are replaced at the transport boundary. No external I/O. */
 import assert from "node:assert/strict";
-import { chromium, type Browser, type Route } from "playwright";
-import { prepareEmersonCart } from "../src/suppliers/emerson-cart-adapter.ts";
+import { chromium, type Browser, type BrowserContext, type Route } from "playwright";
+import { prepareEmersonCart, prepareSignedInEmersonReview } from "../src/suppliers/emerson-cart-adapter.ts";
 import type { SupplierCartPrepareCommand } from "../src/suppliers/cart-preparation.ts";
 
 const command: SupplierCartPrepareCommand = {
@@ -15,27 +15,31 @@ const command: SupplierCartPrepareCommand = {
 const browser=await chromium.launch({executablePath:process.env.CHROMIUM_BIN,
   args:["--disable-background-networking","--host-resolver-rules=MAP * ~NOTFOUND"]});
 const cases=["existing","normal","savedCard","disguised","redirect","unknown","replay",
-  "replacedAdd","duplicateView","badUnits","wrongLine","extraLine","lostLineOnReload"] as const;
+  "replacedAdd","duplicateView","badUnits","wrongLine","extraLine","lostLineOnReload",
+  "reviewInStock","reviewUnknown","reviewOutOfStock","reviewOccupied","reviewWrongPack","reviewLostLine","reviewPayment"] as const;
 async function check(scenario:typeof cases[number],width:number) {
   const ctx=await browser.newContext({offline:true,serviceWorkers:"block",viewport:{width,height:844}});
   const page=await ctx.newPage();
   const problems:string[]=[];
+  const review = scenario.startsWith("review");
   let blocks=0, accepted=0, delivery=0, paymentClicks=0, clicks=0, replies=0, summaries=0;
   const replaces = ["replacedAdd","duplicateView","wrongLine","lostLineOnReload"].includes(scenario);
   page.on("requestfinished", req=>{ if(req.method()==="POST") replies++; });
   page.on("console", m=>{if(m.text()==="paid")paymentClicks++; if(m.text()==="add")clicks++;});
   page.on("pageerror",()=>problems.push("page error"));
   const header='<button aria-label="Account Dropdown">Account</button><button id="basket" onclick="msg.hidden=false">Cart ('+
-    (scenario==="existing"?"2":"0")+')</button><aside hidden id="msg">Your cart is empty</aside>';
+    (scenario==="existing"||scenario==="reviewOccupied"?"2":"0")+')</button><aside hidden id="msg">Your cart is empty</aside>'+
+    '<script>document.addEventListener("keydown",e=>{if(e.key==="Escape")msg.hidden=true})</script>';
   const normal="mutation Add { addToCart { id } }";
-  const query=scenario==="savedCard" ? "mutation Add { useSavedCard { id } }"
+  const query=scenario==="savedCard" || scenario==="reviewPayment" ? "mutation Add { useSavedCard { id } }"
     :scenario==="disguised" ? "mutation Add { addToCart { id } submitOrder { id } }"
     :scenario==="unknown" ? "mutation Add { newAction { id } }" : normal;
   const doc=(u:URL)=>{
     if(u.pathname==="/shop") return header+(u.search?'<a data-testid="go-to-pdp" href="/products/detail/pack/DY0007">Example</a>':'');
-    if(u.pathname==="/products/detail/pack/DY0007")return header+`
-      <section data-testid="aviary-columns"><h1>Example</h1><p>Item Code</p><p>DY0007</p><p>In stock</p>
-      <button>300 tablets</button><input aria-label="Quantity selector" type="number" value="1" aria-valuenow="1"
+    if(u.pathname.startsWith("/products/detail/") && u.pathname.endsWith("/DY0007"))return header+`
+      <section data-testid="aviary-columns"><h1>Example</h1><p>Item Code</p><p>DY0007</p>
+      <p>${scenario==="reviewUnknown"?"Availability varies":scenario==="reviewOutOfStock"?"Out of stock":"In stock"}</p>
+      <button>${scenario==="reviewWrongPack"?"150 tablets":"300 tablets"}</button><input aria-label="Quantity selector" type="number" value="1" aria-valuenow="1"
       data-testid="aviary-quantity-selector-input"><button id="add">Add to cart</button>
       <a hidden id="view" href="/checkout">View cart</a></section>
       ${scenario==="duplicateView"?'<aside><a href="/checkout">View cart</a><button onclick="console.log(\'add\')">Add to cart</button></aside>':""}
@@ -49,7 +53,7 @@ async function check(scenario:typeof cases[number],width:number) {
       }</script>`;
     if(u.pathname==="/checkout"){
       summaries++;
-      const wrong = scenario==="wrongLine" || (scenario==="lostLineOnReload" && summaries===2);
+      const wrong = scenario==="wrongLine" || ((scenario==="lostLineOnReload"||scenario==="reviewLostLine") && summaries===2);
       return `<h1>Order summary</h1><h5>${scenario==="badUnits"?"2 Units":"1 Unit"}</h5>
         <div data-e2e="line-wrapper"><a href="/products/detail/pack/${wrong?"DY0003":"DY0007"}">Item</a>
           <div role="spinbutton" aria-label="Item quantity widget" aria-valuenow="1">
@@ -93,6 +97,44 @@ async function check(scenario:typeof cases[number],width:number) {
     }),
   };
   try{
+    if (review) {
+      // Reuse the actual signed-in page's transport boundary. The fixture
+      // cannot open a new browser or restore a cookie.
+      const shop = "https://www.emersonecologics.com/shop";
+      await page.route(shop, route => route.fulfill({ contentType:"text/html", body:header }));
+      await page.goto(shop);
+      await page.unroute(shop);
+      const signedPage = new Proxy(page, {
+        get(target, key) {
+          if (key === "context") return () => guardedContext as unknown as BrowserContext;
+          const value = Reflect.get(target, key, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      const result = await prepareSignedInEmersonReview(signedPage, {
+        storefront: shop,
+        restore: async () => { throw Error("A review must never restore a session"); },
+        verified: async verified => { assert.equal(verified,signedPage); },
+      });
+      const expected = {
+        reviewInStock: { stock:"in_stock",cart:"one_verified",outcome:"prepared" },
+        reviewUnknown: { stock:"unconfirmed",cart:"empty",outcome:"held" },
+        reviewOutOfStock: { stock:"out_of_stock",cart:"empty",outcome:"held" },
+        reviewOccupied: { stock:"in_stock",cart:"occupied",outcome:"held" },
+        reviewWrongPack: { stock:"unconfirmed",cart:"unconfirmed",outcome:"held" },
+        reviewLostLine: { stock:"in_stock",cart:"unconfirmed",outcome:"uncertain" },
+        reviewPayment: { stock:"in_stock",cart:"unconfirmed",outcome:"uncertain" },
+      };
+      assert.deepEqual(result,expected[scenario as keyof typeof expected]);
+      assert.deepEqual(problems,[]);
+      assert.equal(delivery,0);
+      assert.equal(paymentClicks,0);
+      assert.equal(clicks,["reviewInStock","reviewLostLine","reviewPayment"].includes(scenario) ? 1 : 0);
+      assert.equal(accepted,["reviewInStock","reviewLostLine"].includes(scenario) ? 1 : 0);
+      if (scenario==="reviewInStock") assert.equal(summaries,2);
+      console.log(JSON.stringify({width,scenario,...result,accepted,delivery,paymentClicks,clicks}));
+      return;
+    }
     const result=await prepareEmersonCart(command,"session=fixture",{launchBrowser:async()=>({
       newContext:async()=>guardedContext,close:async()=>{}} as unknown as Browser)});
     console.log(JSON.stringify({width,scenario,status:result.status,reason:result.reason,blocks,accepted,replies,delivery,paymentClicks,clicks}));
@@ -119,6 +161,7 @@ async function check(scenario:typeof cases[number],width:number) {
 try{
   let failures=0;
   for(const width of [1440,390]) for(const scenario of cases) {
+    if(process.argv.includes("--handoff-review") && !scenario.startsWith("review"))continue;
     try{await check(scenario,width);}
     catch(error){console.error({width,scenario,error});failures++;}
   }

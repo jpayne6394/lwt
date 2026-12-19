@@ -165,6 +165,11 @@ export async function createRuntime() {
       const adapter = adapters.find(candidate => candidate.supplier.id === "emerson-ecologics");
       return adapter instanceof EmersonCatalogSupplierAdapter && adapter.ordersSessionUsable();
     },
+    prepareAttendedEmersonReview: async () => {
+      const adapter = adapters.find(candidate => candidate.supplier.id === "emerson-ecologics");
+      return adapter instanceof EmersonCatalogSupplierAdapter ? adapter.prepareAttendedReview()
+        : { stock: "unconfirmed", cart: "unconfirmed", outcome: "held" };
+    },
     inspectCurrentEmersonCart: async () => {
       const adapter = adapters.find(candidate => candidate.supplier.id === "emerson-ecologics");
       return adapter instanceof EmersonCatalogSupplierAdapter ? adapter.inspectOrdersCart() : "cart_unconfirmed";

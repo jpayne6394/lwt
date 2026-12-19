@@ -27,6 +27,7 @@ type CartTestStatus = import("../suppliers/emerson-cart-adapter.ts").CartTestSta
 type ObserveSignIn = import("../suppliers/emerson-session-view.ts").ObserveSignIn;
 type SignInObservation = import("../suppliers/emerson-session-view.ts").SignInObservation;
 type CurrentCart = import("../suppliers/emerson-cart-adapter.ts").CurrentEmersonCart;
+type EmersonReviewResult = import("../suppliers/emerson-cart-adapter.ts").EmersonReviewResult;
 type CartAction = "start" | "status" | "inspect" | "inspect_status" | "verify_access" | "access_status" | "read_cart" | "read_cart_status";
 function observationKey(id: string, action: CartAction) {
   if (action === "read_cart" || action === "read_cart_status") return "current:" + id;
@@ -40,8 +41,11 @@ type TestCartOnce = (id: string, action: CartAction) => CartTestStatus | Inspect
 // These opaque IDs are generated or authenticated by Synapse. Neither an
 // operator session nor a supplier credential can be resumed by this path.
 type ConfirmedOwner = { owner: string; checkId: string };
-type BrowserCommand = { request: BrowserRequest; binding?: ConfirmedOwner } | { resumeOwner: string };
-type WorkerBrowserReply = BrowserReply | { status: "handed_off"; checkId: string; proofId: string; remainingMs: number };
+type BrowserCommand = { request: BrowserRequest; binding?: ConfirmedOwner; review?: true }
+  | { resumeOwner: string } | { reviewStatus: string };
+type ReviewBrowserReply = { status: "review_running" | "review_missing" } |
+  { status: "review_complete"; accountVerified: boolean; checkedAt: string; result: EmersonReviewResult };
+type WorkerBrowserReply = BrowserReply | ReviewBrowserReply | { status: "handed_off"; checkId: string; proofId: string; remainingMs: number };
 type PrivateCheck = { action: "saved" | "recheck"; binding?: ConfirmedOwner; status: BrowserReply["status"] };
 const opaqueId = (x: unknown): x is string => typeof x === "string" &&
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(x);
@@ -53,12 +57,17 @@ function readBrowserCommand(raw: unknown): BrowserCommand | undefined {
     if (!opaqueId(core.id) || Object.keys(raw).length !== 2) return;
     return { resumeOwner: core.id };
   }
-  const request = parseAttendedBrowserRequest(core);
+  if (core.action === "review_status") {
+    if (!opaqueId(core.id) || Object.keys(raw).length !== 2) return;
+    return { reviewStatus: core.id };
+  }
+  const review = core.action === "handoff_review";
+  const request = parseAttendedBrowserRequest(review ? { ...core, action: "handoff" } : core);
   if (!request) return;
-  if (owner === undefined && checkId === undefined && request.action !== "recheck") return { request };
+  if (!review && owner === undefined && checkId === undefined && request.action !== "recheck") return { request };
   if ((request.action !== "saved" && request.action !== "handoff" && request.action !== "recheck")
       || !opaqueId(owner) || !opaqueId(checkId)) return;
-  return { request, binding: {owner, checkId} };
+  return { request, binding: {owner, checkId}, ...(review ? { review: true } : {}) };
 }
 
 export type ServerContext = {
@@ -84,6 +93,7 @@ export type ServerContext = {
   verifyEmersonAccess?: (observe: ObserveSignIn) => Promise<InspectionResult>;
   emersonAttendedBrowser?: (request: BrowserRequest) => Promise<BrowserReply>;
   emersonSessionUsable?: () => boolean;
+  prepareAttendedEmersonReview?: () => Promise<EmersonReviewResult>;
   emersonBrowserParked?: () => boolean;
   inspectCurrentEmersonCart?: () => Promise<CurrentCart>;
   inspectEmersonAccount?: (observe: ObserveSignIn) => Promise<InspectionResult>;
@@ -246,11 +256,13 @@ export function startServer(context: ServerContext, options: StartServerOptions)
   // Recovery reads can only return status. A replay in this worker process
   // never repeats the submission, even after the normal cooldown expires.
   const savedChecks = new Map<string, PrivateCheck>();
+  const reviewRuns = new Map<string, ReviewBrowserReply>();
   const usedTabIds = new Set<string>();
   const canRecheck = (owner: string) => !preparing && !cleanupPending && lastProof?.binding?.owner === owner
     && Date.now() >= lastProof.until && cartTests.get(lastProof.key) === "account_verified" && parked();
   const browserRequest = async (command: BrowserCommand): Promise<WorkerBrowserReply> => {
     if (!context.emersonAttendedBrowser) return { status: "unavailable" };
+    if ("reviewStatus" in command) return reviewRuns.get(command.reviewStatus) ?? { status: "review_missing" };
     if ("resumeOwner" in command) {
       // Read only the in-memory state. Never launch, show a frame,
       // re-authenticate, refresh the deadline or alter the empty-cart check.
@@ -263,6 +275,37 @@ export function startServer(context: ServerContext, options: StartServerOptions)
       return { status: "handed_off", checkId: proof.binding.checkId, proofId: proof.key.slice("access:".length), remainingMs };
     }
     const { request: input, binding } = command;
+    if (command.review) {
+      const check = context.emersonAttendedBrowser;
+      const prepare = context.prepareAttendedEmersonReview;
+      if (!binding || !prepare || input.action !== "handoff") return { status: "unavailable" };
+      const previous = reviewRuns.get(input.id);
+      if (previous) return previous;
+      if (preparing || cleanupPending || reviewRuns.size >= 1000) return { status: "busy" };
+      preparing = true;
+      lastEmpty = undefined;
+      const running = { status: "review_running" } as const;
+      reviewRuns.set(input.id, running);
+      // The worker owns the task once accepted. Closing Synapse cannot
+      // pause it or cause the operator's one instruction to run again.
+      void (async () => {
+        let accountVerified = false;
+        let result: EmersonReviewResult = { stock: "unconfirmed", cart: "unconfirmed", outcome: "held" };
+        try {
+          accountVerified = (await check(input)).status === "handed_off";
+          if (accountVerified) result = await prepare();
+        } catch {
+          if (accountVerified) result = { stock: "unconfirmed", cart: "unconfirmed", outcome: "uncertain" };
+        } finally {
+          const checkedAt = new Date().toISOString();
+          reviewRuns.set(input.id, { status: "review_complete", accountVerified, checkedAt, result });
+          cleanupPending ||= result.outcome === "uncertain";
+          preparing = false;
+          console.info("[emerson-review]", { id: input.id, checkedAt, accountVerified, ...result });
+        }
+      })();
+      return running;
+    }
     if (input.action === "view" && proofCurrent(input.id)) return { status: "handed_off" };
     const recheck = input.action === "recheck";
     const privateCheck = input.action === "saved" || recheck;
