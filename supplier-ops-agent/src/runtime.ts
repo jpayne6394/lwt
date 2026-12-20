@@ -157,6 +157,13 @@ export async function createRuntime() {
       const adapter = adapters.find(candidate => candidate.supplier.id === "emerson-ecologics");
       return adapter instanceof EmersonCatalogSupplierAdapter ? adapter.attendedBrowser(request) : { status: "unavailable" };
     } : undefined,
+    emersonSavedReviewBrowser: async id => {
+      if (process.env.LWT_EMERSON_BROWSER_HOST !== "browserbase" || process.env.LWT_EMERSON_BROWSERBASE_FREE_APPROVED !== "1")
+        return { status: "browserbase_setup_required" };
+      const adapter = adapters.find(candidate => candidate.supplier.id === "emerson-ecologics");
+      return adapter instanceof EmersonCatalogSupplierAdapter ? adapter.attendedBrowser({ action: "saved", id })
+        : { status: "unavailable" };
+    },
     emersonBrowserParked: () => {
       const adapter = adapters.find(candidate => candidate.supplier.id === "emerson-ecologics");
       return adapter instanceof EmersonCatalogSupplierAdapter && adapter.browserParked();

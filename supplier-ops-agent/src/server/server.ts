@@ -44,9 +44,14 @@ type ConfirmedOwner = { owner: string; checkId: string };
 type BrowserCommand = { request: BrowserRequest; binding?: ConfirmedOwner; review?: true }
   | { resumeOwner: string } | { reviewStatus: string } | { reviewOwner: string };
 type ReviewAccountCheck = "handed_off" | "closed" | "busy" | "blocked" | "sign_in_incomplete"
-  | "account_mismatch" | "identity_unconfirmed" | "unavailable";
+  | "account_mismatch" | "identity_unconfirmed" | "unavailable" | "entry_denied" | "entry_challenge"
+  | "entry_rate_limited" | "entry_unavailable" | "unsupported_sign_in" | "configuration_mismatch"
+  | "browserbase_setup_required" | "browserbase_quota_unavailable" | "browserbase_quota_exhausted"
+  | "browserbase_busy" | "browserbase_unavailable";
 const reviewAccountChecks = new Set<string>(["handed_off", "closed", "busy", "blocked", "sign_in_incomplete",
-  "account_mismatch", "identity_unconfirmed", "unavailable"]);
+  "account_mismatch", "identity_unconfirmed", "unavailable", "entry_denied", "entry_challenge", "entry_rate_limited",
+  "entry_unavailable", "unsupported_sign_in", "configuration_mismatch", "browserbase_setup_required",
+  "browserbase_quota_unavailable", "browserbase_quota_exhausted", "browserbase_busy", "browserbase_unavailable"]);
 type ReviewBrowserReply = { status: "review_running" | "review_missing" } |
   { status: "review_complete"; accountVerified: boolean; accountCheck: ReviewAccountCheck; checkedAt: string; result: EmersonReviewResult };
 type WorkerBrowserReply = BrowserReply | ReviewBrowserReply | { status: "handed_off"; checkId: string; proofId: string; remainingMs: number };
@@ -69,8 +74,9 @@ function readBrowserCommand(raw: unknown): BrowserCommand | undefined {
     if (!opaqueId(core.id) || Object.keys(raw).length !== 2) return;
     return { reviewOwner: core.id };
   }
-  const review = core.action === "handoff_review";
-  const request = parseAttendedBrowserRequest(review ? { ...core, action: "handoff" } : core);
+  const review = core.action === "handoff_review" || core.action === "saved_review";
+  const request = parseAttendedBrowserRequest(core.action === "saved_review" ? { ...core, action: "saved" }
+    : review ? { ...core, action: "handoff" } : core);
   if (!request) return;
   if (!review && owner === undefined && checkId === undefined && request.action !== "recheck") return { request };
   if ((request.action !== "saved" && request.action !== "handoff" && request.action !== "recheck")
@@ -100,6 +106,7 @@ export type ServerContext = {
   } | null;
   verifyEmersonAccess?: (observe: ObserveSignIn) => Promise<InspectionResult>;
   emersonAttendedBrowser?: (request: BrowserRequest) => Promise<BrowserReply>;
+  emersonSavedReviewBrowser?: (id: string) => Promise<BrowserReply>;
   emersonSessionUsable?: () => boolean;
   prepareAttendedEmersonReview?: () => Promise<EmersonReviewResult>;
   emersonBrowserParked?: () => boolean;
@@ -270,7 +277,8 @@ export function startServer(context: ServerContext, options: StartServerOptions)
   const canRecheck = (owner: string) => !preparing && !cleanupPending && lastProof?.binding?.owner === owner
     && Date.now() >= lastProof.until && cartTests.get(lastProof.key) === "account_verified" && parked();
   const browserRequest = async (command: BrowserCommand): Promise<WorkerBrowserReply> => {
-    if (!context.emersonAttendedBrowser) return { status: "unavailable" };
+    const attend = context.emersonAttendedBrowser;
+    if (!attend) return { status: "unavailable" };
     if ("reviewStatus" in command) return reviewRuns.get(command.reviewStatus) ?? { status: "review_missing" };
     if ("reviewOwner" in command) return reviewRuns.get(latestReviewByOwner.get(command.reviewOwner) ?? "") ?? { status: "review_missing" };
     if ("resumeOwner" in command) {
@@ -286,25 +294,32 @@ export function startServer(context: ServerContext, options: StartServerOptions)
     }
     const { request: input, binding } = command;
     if (command.review) {
-      const check = context.emersonAttendedBrowser;
       const prepare = context.prepareAttendedEmersonReview;
-      if (!binding || !prepare || input.action !== "handoff") return { status: "unavailable" };
+      const saved = input.action === "saved";
+      const checkSaved = context.emersonSavedReviewBrowser;
+      if (!binding || !prepare || (saved ? !checkSaved : input.action !== "handoff")) return { status: "unavailable" };
       const previous = reviewRuns.get(input.id);
       if (previous) return previous;
       if (preparing || cleanupPending || reviewRuns.size >= 1000) return { status: "busy" };
+      if (saved) {
+        if (hasBoundBrowser() || parked() || savedChecks.has(input.id) || Date.now() < nextAccountCheck)
+          return { status: "busy" };
+        nextAccountCheck = Date.now() + EMERSON_ACCESS_MS;
+        lastProof = undefined;
+      }
       preparing = true;
       lastEmpty = undefined;
       const running = { status: "review_running" } as const;
       reviewRuns.set(input.id, running);
       latestReviewByOwner.set(binding.owner, input.id);
-      console.info("[emerson-review] Handoff accepted", { id: input.id });
+      console.info("[emerson-review] Handoff accepted", { id: input.id, entry: saved ? "saved_sign_in" : "operator" });
       // The worker owns the task once accepted. Closing Synapse cannot
       // pause it or cause the operator's one instruction to run again.
       void (async () => {
         let accountCheck: ReviewAccountCheck = "unavailable";
         let result: EmersonReviewResult = { stock: "unconfirmed", cart: "unconfirmed", outcome: "held" };
         try {
-          const checked = (await check(input)).status;
+          const checked = (saved && checkSaved ? await checkSaved(input.id) : await attend(input)).status;
           if (reviewAccountChecks.has(checked)) accountCheck = checked as ReviewAccountCheck;
           if (accountCheck === "handed_off") result = await prepare();
         } catch {
@@ -321,6 +336,7 @@ export function startServer(context: ServerContext, options: StartServerOptions)
       return running;
     }
     if (reviewRuns.get(input.id)?.status === "review_running") return { status: "busy" };
+    if (input.action === "saved" && reviewRuns.has(input.id)) return { status: "closed" };
     if (input.action === "view" && proofCurrent(input.id)) return { status: "handed_off" };
     const recheck = input.action === "recheck";
     const privateCheck = input.action === "saved" || recheck;

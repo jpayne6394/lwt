@@ -100,6 +100,52 @@ test("one-item review waits for account verification and status reads cannot rep
     assert.deepEqual([verified, prepared], [2, 1]);
   });
 });
+test("saved review owns the session from acceptance and stops on supplier verification", async () => {
+  for (const accountCheck of ["handed_off", "entry_challenge"] as const) {
+    const id = command.commandId, checkId = command.draftId;
+    const owner = "11111111-2222-4444-8888-555555555555";
+    const start = { id, owner, checkId, action: "saved_review" };
+    let signIns = 0, preparations = 0;
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    await withServer({
+      emersonAttendedBrowser: async () => { assert.fail("No operator, local browser or account-only fallback"); },
+      emersonSavedReviewBrowser: async requestId => {
+        assert.equal(requestId, id);
+        signIns++;
+        await pending;
+        return { status: accountCheck };
+      },
+      prepareAttendedEmersonReview: async () => {
+        preparations++;
+        return { stock: "in_stock", cart: "one_verified", outcome: "prepared" };
+      },
+    }, async base => {
+      const send = async (body: unknown, auth = token) => fetch(base + "/api/suppliers/emerson-attended-browser", {
+        method: "POST", headers: { authorization: "Bearer " + auth, "content-type": "application/json" }, body: JSON.stringify(body),
+      });
+      const latest = async () => (await send({ id: owner, action: "review_latest" })).json();
+      assert.equal((await send(start, read)).status, 401);
+      assert.equal((await send({ id, action: "saved_review" })).status, 400);
+      assert.deepEqual(await latest(), { status: "review_missing" });
+      try {
+        assert.deepEqual(await (await send(start)).json(), { status: "review_running" });
+        assert.deepEqual(await latest(), { status: "review_running" });
+        assert.deepEqual(await (await send({ ...start, id: checkId })).json(), { status: "busy" });
+        assert.deepEqual(await (await send(start)).json(), { status: "review_running" });
+        assert.deepEqual([signIns, preparations], [1, 0]);
+      } finally { finish(); }
+      const done = await latest();
+      assert.equal(done.status, "review_complete");
+      assert.equal(done.accountCheck, accountCheck);
+      assert.equal(done.accountVerified, accountCheck === "handed_off");
+      assert.deepEqual(await (await send(start)).json(), done);
+      assert.deepEqual(await (await send({ ...start, action: "saved" })).json(), { status: "closed" });
+      assert.deepEqual(await (await send({ ...start, id: checkId })).json(), { status: "busy" });
+      assert.deepEqual([signIns, preparations], [1, accountCheck === "handed_off" ? 1 : 0]);
+    });
+  }
+});
 test("only distinct build token can prepare, never catalog READ/RUN/dashboard authority", async () => {
   let calls = 0;
   await withServer({ prepareSupplierCart: async c => { calls++; return cartPrepareReceipt(c, "blocked", "auth_required"); } }, async base => {
