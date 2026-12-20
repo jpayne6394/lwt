@@ -13,10 +13,10 @@ export type BrowserInput =
   | { kind: "text"; text: string };
 export type BrowserRequest = { id: string; action: "open"; viewport: "wide" | "compact" }
   | { id: string; action: "view" | "handoff" | "close" | "saved" | "recheck" }
-  | { id: string; action: "input"; input: BrowserInput };
+  | { id: string; action: "input" | "input_fast"; input: BrowserInput };
 type EntryStop = "entry_denied" | "entry_challenge" | "entry_rate_limited" | "unexpected_location" | "entry_unavailable";
 export type BrowserStatus = EntryStop | "recheck_available" | "inventory_ready" | "configuration_mismatch" | "identity_unconfirmed" | "operator" | "handed_off" | "closed" | "blocked" | "busy" | "unavailable"
-  | "sign_in_incomplete" | "account_mismatch" | "unsupported_sign_in";
+  | "sign_in_incomplete" | "account_mismatch" | "unsupported_sign_in" | "input_applied";
 export type BrowserReply = { status: BrowserStatus; frame?: string; inputAllowed?: boolean; verificationRequired?: true; width?: number; height?: number };
 // Private callback, never part of the browser request. There is no input or frame
 // channel for the saved-login operation, including while a view is reconnecting.
@@ -42,7 +42,7 @@ export function parseAttendedBrowserRequest(value: unknown): BrowserRequest | un
   if (action === "open" && Object.keys(value).length === 3 && (value.viewport === "wide" || value.viewport === "compact"))
     return { id, action, viewport: value.viewport };
   if (Object.keys(value).length === 2 && (action === "view" || action === "handoff" || action === "close" || action === "saved" || action === "recheck")) return { id, action };
-  if (action !== "input" || Object.keys(value).length !== 3 || !isRecord(input)) return;
+  if ((action !== "input" && action !== "input_fast") || Object.keys(value).length !== 3 || !isRecord(input)) return;
   const count = Object.keys(input).length;
   if (input.kind === "click" && count === 3 && typeof input.x === "number" && typeof input.y === "number" &&
       Number.isInteger(input.x) && Number.isInteger(input.y) &&
@@ -54,7 +54,7 @@ export function parseAttendedBrowserRequest(value: unknown): BrowserRequest | un
     attendedBrowserKeys.includes(input.key as BrowserInputKey))
     return { id, action, input: { kind: "key", key: input.key as BrowserInputKey } };
   if (input.kind === "text" && count === 2 && typeof input.text === "string" &&
-    /^[^\u0000-\u001f\u007f]{1,4}$/u.test(input.text) && Array.from(input.text).length === 1)
+    /^[^\u0000-\u001f\u007f]{1,40}$/u.test(input.text) && (action === "input_fast" || Array.from(input.text).length === 1))
     return { id, action, input: { kind: "text", text: input.text } };
 }
 type BrowserInputKey = typeof attendedBrowserKeys[number];
@@ -62,6 +62,7 @@ type BrowserInputKey = typeof attendedBrowserKeys[number];
 type OperatorSession = {
   id: string; browser: Browser; page: Page; viewport: typeof attendedViewport; expired: boolean; refused: boolean;
   entryStop?: EntryStop; privateLogin: boolean; operatorVerification: boolean; receivedText: boolean;
+  stage?: "verification" | "sign_in" | "storefront";
   unsupported: boolean; checking: boolean; cleanup: () => Promise<void>;
 };
 
@@ -110,9 +111,9 @@ export class EmersonAttendedBrowser {
     if (this.#opening === request.id) return { status: "busy" };
     const session = this.#session;
     if (!session || request.id !== session.id) return { status: "closed" };
-    // A passive screenshot already in progress can finish before the handoff.
-    // A different input operation or another handoff still has exclusive control.
-    if (request.action === "handoff" && this.#viewFinished) await this.#viewFinished;
+    const entering = request.action === "input" || request.action === "input_fast";
+    // Let a passive capture finish before control changes or input arrives.
+    if ((request.action === "handoff" || entering) && this.#viewFinished) await this.#viewFinished;
     if (this.#session !== session) return { status: "closed" };
     if (this.#busy) return { status: "busy" };
     this.#busy = true;
@@ -127,7 +128,7 @@ export class EmersonAttendedBrowser {
         if (session.operatorVerification || loginPath(new URL(session.page.url()))) return { status: "sign_in_incomplete" };
         return await this.#handoff(session);
       }
-      if (request.action === "input" && loginPath(new URL(session.page.url()))) {
+      if (entering && loginPath(new URL(session.page.url()))) {
         const { input } = request;
         if (input.kind === "click") {
           if (input.x >= session.viewport.width || input.y >= session.viewport.height) return { status: "busy" };
@@ -138,8 +139,12 @@ export class EmersonAttendedBrowser {
         else if (!session.operatorVerification) {
           session.receivedText = true;
           await session.page.keyboard.insertText(input.text);
+        } else if (request.action === "input_fast") {
+          return { status: "busy" };
         }
+        if (request.action === "input_fast") return { status: "input_applied" };
       }
+      if (request.action === "input_fast") return { status: "busy" };
       return await this.#frame(session);
     } catch (error) {
       if (request.action === "view" && error instanceof Error && error.name === "TimeoutError" &&
@@ -363,6 +368,11 @@ export class EmersonAttendedBrowser {
 
   async #frame(session: OperatorSession): Promise<BrowserReply> {
     if (await this.#denied(session)) return this.#stop(session);
+    const stage = session.operatorVerification ? "verification" : loginPath(new URL(session.page.url())) ? "sign_in" : "storefront";
+    if (stage !== session.stage) {
+      session.stage = stage;
+      console.info("[emerson-operator] Stage", { id: session.id, stage });
+    }
     // Direct preview is confined to a verification page in the fresh browser
     // before any text entry. All credential-entry views retain password masking.
     const preview = session.operatorVerification && !session.receivedText;
@@ -383,6 +393,8 @@ export class EmersonAttendedBrowser {
   async #close(session: OperatorSession) {
     if (this.#session !== session) return;
     this.#session = undefined;
+    if (!session.privateLogin) console.info("[emerson-operator] End", { id: session.id, stage: session.stage,
+      reason: session.expired ? "expired" : session.entryStop ?? (session.refused ? "refused" : "closed") });
     // Keep the request guard installed until a rejected page is actually closed.
     try { await session.browser.close().catch(() => undefined); await session.cleanup(); }
     finally { this.#release(); }

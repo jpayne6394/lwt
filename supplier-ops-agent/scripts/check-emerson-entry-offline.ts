@@ -1,7 +1,7 @@
 import { chromium, type Browser } from "playwright";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { EmersonAttendedBrowser } from "../src/suppliers/emerson-attended-browser.ts";
+import { EmersonAttendedBrowser, parseAttendedBrowserRequest } from "../src/suppliers/emerson-attended-browser.ts";
 import { readEmersonEntry, EMERSON_SIGN_IN, projectEmersonEntry } from "../src/suppliers/emerson-public-login-observer.ts";
 const browser=await chromium.launch({executablePath:process.env.CHROMIUM_BIN, headless:true, args:["--host-resolver-rules=MAP * ~NOTFOUND","--disable-background-networking"]});
 const form='<input type="email"><input type="password"><button>Sign in</button>';
@@ -38,6 +38,12 @@ try {
    console.log({width,status,kind,reads,writes,ignored});
  }
  assert.equal(projectEmersonEntry({status:403,kind:"sign_in_form",responder:"unspecified",redirected:false}).kind,"no_document");
+ const inputId = randomUUID();
+ const fast = {id:inputId,action:"input_fast",input:{kind:"text",text:"a".repeat(40)}};
+ assert.deepEqual(parseAttendedBrowserRequest(fast), fast);
+ assert.equal(parseAttendedBrowserRequest({...fast,action:"input"}),undefined);
+ assert.equal(parseAttendedBrowserRequest({...fast,input:{kind:"text",text:"a".repeat(41)}}),undefined);
+ assert.equal(parseAttendedBrowserRequest({...fast,input:{kind:"text",text:"a\nb"}}),undefined);
  for (const viewport of ["wide", "compact"] as const) {
    let confirmCalls = 0;
    let documents = 0;
@@ -64,7 +70,7 @@ try {
        return route.fulfill({
          status:first ? 403 : 200, contentType:"text/html",
          headers:first && !hardRefusal ? {"cf-mitigated":"challenge"} : {},
-         body:first ? entry : form,
+         body:first ? entry : form + '<script>document.querySelector("button").onclick=()=>location.assign("/shop");</script>',
        });
      });
      return {
@@ -104,8 +110,35 @@ try {
      assert.equal(formView.inputAllowed,true);
      assert.equal(documents,2);
      assert.equal(confirmCalls,0);
-     await operatorPage!.goto(new URL("/shop", EMERSON_SIGN_IN).href);
      const capture = operatorPage!.screenshot.bind(operatorPage!);
+     let captured = 0;
+     let startInputFrame!: () => void;
+     let finishInputFrame!: () => void;
+     const inputFrameStarted = new Promise<void>(resolve => { startInputFrame = resolve; });
+     const inputFramePending = new Promise<void>(resolve => { finishInputFrame = resolve; });
+     operatorPage!.screenshot = async options => {
+       captured++;
+       startInputFrame();
+       await inputFramePending;
+       return capture(options);
+     };
+     await operatorPage!.locator("input[type=email]").focus();
+     const inputView = control.handle({id,action:"view"});
+     await inputFrameStarted;
+     const email = "operator@example.invalid";
+     const typed = control.handle({id,action:"input_fast",input:{kind:"text",text:email}});
+     try { assert.equal(await operatorPage!.locator("input[type=email]").inputValue(),""); }
+     finally { finishInputFrame(); }
+     assert.equal((await inputView).status,"operator");
+     assert.deepEqual(await typed,{status:"input_applied"});
+     assert.equal(await operatorPage!.locator("input[type=email]").inputValue(),email);
+     await operatorPage!.locator("input[type=password]").focus();
+     assert.deepEqual(await control.handle({id,action:"input_fast",input:{kind:"text",text:"fixture password"}}),{status:"input_applied"});
+     assert.equal(await operatorPage!.locator("input[type=password]").inputValue(),"fixture password");
+     await operatorPage!.getByRole("button",{name:"Sign in",exact:true}).focus();
+     assert.deepEqual(await control.handle({id,action:"input_fast",input:{kind:"key",key:"Enter"} }),{status:"input_applied"});
+     await operatorPage!.waitForURL(new URL("/shop",EMERSON_SIGN_IN).href);
+     assert.equal(captured,1);
      let markCapture!: () => void;
      const capturing = new Promise<void>(resolve => { markCapture = resolve; });
      const delayed = new Promise<void>(resolve => { releaseFrame = resolve; });
@@ -124,7 +157,7 @@ try {
      assert.deepEqual(await handoff,{status:"handed_off"});
      assert.equal(confirmCalls,1);
      confirmCalls = 0;
-     console.log({viewport, operatorVerification:true, normalForm:true, slowFrameHandoff:true, prematureHandoff:false});
+     console.log({viewport, operatorVerification:true, normalForm:true, inputsAcknowledgedWithoutImages:3, slowFrameHandoff:true, prematureHandoff:false});
    } finally {
      releaseFrame?.();
      releaseFont?.();
