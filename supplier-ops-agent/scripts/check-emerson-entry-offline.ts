@@ -188,4 +188,52 @@ try {
    assert.equal(documents,1);
    assert.equal(confirmCalls,0);
  }
+ for (const viewport of ["wide", "compact"] as const) {
+   const context=await browser.newContext({offline:true, serviceWorkers:"block"});
+   let operator!: import("playwright").Page;
+   let signIns=0, mutations=0, confirmed=0, released=0;
+   await context.route("**/*", route=>{
+     const req=route.request(), url=new URL(req.url());
+     if(url.origin!==new URL(EMERSON_SIGN_IN).origin)return route.abort();
+     if(url.pathname==="/login" && req.method()==="GET")return route.fulfill({contentType:"text/html",body:`<input type="email">
+       <button type="button" onclick="fetch('/login',{method:'POST'}).then(()=>location.assign('/shop'))">Sign in</button>`});
+     if(url.pathname==="/login" && req.method()==="POST"){signIns++;return route.fulfill({body:"Signed in"});}
+     if(url.pathname==="/shop" && req.method()==="GET")return route.fulfill({contentType:"text/html",body:`<h1>Storefront</h1>
+       <button type="button" onclick="fetch('/cart',{method:'POST'}).then(()=>document.body.dataset.result='sent').catch(()=>document.body.dataset.result='blocked')">Fixture cart</button>`});
+     if(url.pathname==="/cart"){mutations++;return route.fulfill({body:"cart change"});}
+     return route.abort();
+   });
+   const control=new EmersonAttendedBrowser(async()=>{
+     operator=await context.newPage();
+     return {contexts:()=>[context],close:()=>context.close()} as unknown as Browser;
+   },()=>true,()=>{released++;},async (_browser, page)=>{
+     assert.notEqual(page,operator);
+     assert.equal(operator.isClosed(),true);
+     assert.deepEqual(context.pages(),[page]);
+     assert.equal(page.url(),"about:blank");
+     confirmed++;
+     return "handed_off";
+   },undefined,true,async()=>"https://www.browserbase.com/operator-tab");
+   const id=randomUUID();
+   try {
+     const open=await control.handle({id,action:"open",viewport});
+     assert.equal(open.liveView,"https://www.browserbase.com/operator-tab");
+     assert.equal(open.frame,undefined);
+     assert.deepEqual(await control.handle({id,action:"handoff"}),{status:"sign_in_incomplete"});
+     await operator.locator("input[type=email]").focus();
+     assert.deepEqual(await control.handle({id,action:"input_fast",input:{kind:"text",text:"mobile fixture"}}),{status:"input_applied"});
+     assert.equal(await operator.locator("input[type=email]").inputValue(),"mobile fixture");
+     await operator.getByRole("button",{name:"Sign in",exact:true}).click();
+     await operator.waitForURL(new URL("/shop",EMERSON_SIGN_IN).href);
+     await operator.getByRole("button",{name:"Fixture cart",exact:true}).click();
+     await operator.waitForFunction(()=>document.body.dataset.result==="blocked");
+     assert.deepEqual([signIns,mutations,confirmed],[1,0,0]);
+     assert.deepEqual(await control.handle({id,action:"handoff"}),{status:"handed_off"});
+     assert.deepEqual([confirmed,released],[1,1]);
+     console.log({viewport,nativeOperatorTyping:true,operatorCartWrites:mutations,privateHandoff:true});
+   } finally {
+     await control.handle({id,action:"close"});
+     await context.close();
+   }
+ }
 } finally {await browser.close()}

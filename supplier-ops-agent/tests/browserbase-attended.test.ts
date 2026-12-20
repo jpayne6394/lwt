@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Browser } from "playwright";
-import { launchBrowserbaseAttended } from "../src/suppliers/browserbase-attended.ts";
+import { browserbaseOperatorView, launchBrowserbaseAttended } from "../src/suppliers/browserbase-attended.ts";
 
 const projectId = "9c68713d-6000-40c9-9d5e-246811114000";
 const contextId = "9c68713d-6000-40c9-9d5e-246811114001";
@@ -27,6 +27,11 @@ function fixture(overrides: { usage?: unknown; active?: boolean; endpoint?: stri
       return Response.json({ id: sessionId });
     }
     reads++;
+    if (url.pathname === "/v1/sessions/" + sessionId + "/debug") {
+      assert.equal(url.searchParams.get("expiresIn"), "480");
+      return Response.json({ debuggerFullscreenUrl: "https://www.browserbase.com/browser-wide",
+        pages: [{ debuggerFullscreenUrl: "https://www.browserbase.com/operator-tab?access=fixture" }] });
+    }
     if (url.pathname === `/v1/projects/${projectId}/usage`) return Response.json(overrides.usage ?? { browserMinutes: 9, proxyBytes: 0 });
     assert.equal(url.pathname, "/v1/sessions");
     const status = url.searchParams.get("status");
@@ -63,10 +68,11 @@ test("the free review creates one private bounded browser and releases it once",
     browserSettings: { size: "regular", solveCaptchas: false, advancedStealth: false, verified: false,
       recordSession: false, logSession: false, context: { id: contextId, persist: true } },
   } }]);
+  assert.equal(await browserbaseOperatorView(browser), "https://www.browserbase.com/operator-tab?access=fixture&navbar=false");
   await Promise.all([browser.close(), browser.close()]);
   assert.deepEqual(client.mutations[1], { path: "/v1/sessions/" + sessionId, body: { projectId, status: "REQUEST_RELEASE" } });
   assert.equal(client.mutations.length, 2);
-  assert.deepEqual(client.observed(), { reads: 3, attempts: 1, disconnects: 1 });
+  assert.deepEqual(client.observed(), { reads: 4, attempts: 1, disconnects: 1 });
 });
 
 test("provider startup failure releases the reserved session and refuses untrusted endpoints", async () => {

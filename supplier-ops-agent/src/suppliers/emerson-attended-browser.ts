@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import type { Browser, Page, Route } from "playwright";
+import type { Browser, Page, Request, Route } from "playwright";
 import { BrowserbaseStartError, type BrowserbaseStatus } from "./browserbase-attended.ts";
 import { classifyEmersonCartRequest } from "./emerson-cart-policy.ts";
 import { EMERSON_SIGN_IN, withBrowserDeadline } from "./emerson-public-login-observer.ts";
@@ -20,7 +20,7 @@ type EntryStop = "entry_denied" | "entry_challenge" | "entry_rate_limited" | "un
 export type BrowserStatus = EntryStop | BrowserbaseStatus | "recheck_available" | "inventory_ready" | "configuration_mismatch" | "identity_unconfirmed" | "operator" | "handed_off" | "closed" | "blocked" | "busy" | "unavailable"
   | "sign_in_incomplete" | "account_mismatch" | "unsupported_sign_in" | "input_applied";
 export type BrowserReply = { status: BrowserStatus; frame?: string; inputAllowed?: boolean; verificationRequired?: true; width?: number;
-  height?: number; host?: "browserbase" };
+  height?: number; host?: "browserbase"; liveView?: string };
 // Private callback, never part of the browser request. There is no input or frame
 // channel for the saved-login operation, including while a view is reconnecting.
 export type PrivateSignIn = {
@@ -66,8 +66,35 @@ type OperatorSession = {
   id: string; browser: Browser; page: Page; viewport: typeof attendedViewport; expired: boolean; refused: boolean;
   entryStop?: EntryStop; privateLogin: boolean; operatorVerification: boolean; receivedText: boolean;
   stage?: "verification" | "sign_in" | "storefront";
-  unsupported: boolean; checking: boolean; cleanup: () => Promise<void>;
+  unsupported: boolean; checking: boolean; liveView?: string; detachPageWatcher: () => void; cleanup: () => Promise<void>;
 };
+
+async function protectBrowserbasePage(page: Page) {
+  const network = await withBrowserDeadline(page.context().newCDPSession(page), 2500);
+  // Keep supplier requests visible to Playwright's route policy when the
+  // saved context has a service worker.
+  await withBrowserDeadline(network.send("Network.setBypassServiceWorker", { bypass: true }), 2500);
+  await withBrowserDeadline(network.send("Browser.setDownloadBehavior", { behavior: "deny" }), 2500);
+}
+
+function nativeSignInTraffic(request: Request, operator: Page): boolean {
+  const url = new URL(request.url());
+  const method = request.method();
+  let path: string;
+  try {
+    if (request.frame().page() !== operator) return false;
+    path = decodeURIComponent(url.pathname);
+  } catch { return false; }
+  if (url.protocol !== "https:" || url.username || url.password || url.port) return false;
+  if (url.origin === origin && /(?:^|\/)(?:accounts?|carts?|checkouts?|orders?|payments?)(?:\/|$)/i.test(path)) return false;
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") return true;
+  if (method !== "POST") return false;
+  if (classifyEmersonCartRequest(request.url(), method, request.postData() ?? "") === "read") return true;
+  if (!loginPath(new URL(operator.url()))) return false;
+  if (url.origin === origin && (loginPath(url) || url.pathname.startsWith("/cdn-cgi/challenge-platform/"))) return true;
+  return (url.origin === "https://challenges.cloudflare.com" && url.pathname.startsWith("/cdn-cgi/challenge-platform/")) ||
+    (["https://www.google.com", "https://www.recaptcha.net"].includes(url.origin) && url.pathname.startsWith("/recaptcha/"));
+}
 
 function renderMemory() {
   if (process.env.RENDER !== "true") return;
@@ -107,6 +134,7 @@ export class EmersonAttendedBrowser {
   readonly #confirm: Confirm;
   readonly #durationMs: number;
   readonly #browserbase: boolean;
+  readonly #nativeView?: (browser: Browser) => Promise<string>;
   constructor(
     launch: () => Promise<Browser>,
     reserve: () => boolean,
@@ -114,6 +142,7 @@ export class EmersonAttendedBrowser {
     confirm: Confirm,
     durationMs = 300_000,
     browserbase = false,
+    nativeView?: (browser: Browser) => Promise<string>,
   ) {
     this.#launch = launch;
     this.#reserve = reserve;
@@ -121,6 +150,7 @@ export class EmersonAttendedBrowser {
     this.#confirm = confirm;
     this.#durationMs = durationMs;
     this.#browserbase = browserbase;
+    this.#nativeView = nativeView;
   }
 
   async handle(request: BrowserRequest, login?: SavedLogin): Promise<BrowserReply> {
@@ -147,6 +177,7 @@ export class EmersonAttendedBrowser {
         if (session.operatorVerification || loginPath(new URL(session.page.url()))) return { status: "sign_in_incomplete" };
         return await this.#handoff(session);
       }
+      if (entering && session.liveView && (request.input.kind === "click" || request.input.kind === "scroll")) return { status: "busy" };
       if (entering && loginPath(new URL(session.page.url()))) {
         const { input } = request;
         if (input.kind === "click") {
@@ -187,9 +218,26 @@ export class EmersonAttendedBrowser {
     }
     // The same account and storefront verification is mandatory for either entry.
     session.checking = true;
+    let page = session.page;
+    if (session.liveView) {
+      const context = page.context();
+      session.detachPageWatcher();
+      const privatePage = await context.newPage();
+      // The browser provider link stays bound to the operator tab. Close it
+      // before lifting the login-only policy or checking the account.
+      await page.close();
+      if (!page.isClosed() || context.pages().length !== 1 || context.pages()[0] !== privatePage ||
+          this.#session !== session || session.expired) {
+        await this.#close(session);
+        return { status: "unavailable" };
+      }
+      console.info("[emerson-operator] Closed the operator tab before handoff", { id: session.id });
+      await protectBrowserbasePage(privatePage);
+      page = privatePage;
+    }
     if (!session.privateLogin) await session.cleanup();
-    await session.page.setViewportSize(attendedViewport);
-    const status = await this.#confirm(session.browser, session.page);
+    await page.setViewportSize(attendedViewport);
+    const status = await this.#confirm(session.browser, page);
     if (session.privateLogin && (session.refused || session.expired || session.unsupported || this.#session !== session)) {
       await this.#close(session);
       return { status: session.refused ? "blocked" : session.unsupported ? "unsupported_sign_in" : "unavailable" };
@@ -220,13 +268,10 @@ export class EmersonAttendedBrowser {
       if (this.#browserbase) {
         if (browser.contexts().length !== 1 || context.pages().length !== 1 || page.url() !== "about:blank")
           throw new Error("Unexpected initial browser state");
-        // Keep the route guard in control of supplier traffic even when
-        // Browserbase restored a context with a registered service worker.
-        const network = await withBrowserDeadline(context.newCDPSession(page), 2500);
-        await withBrowserDeadline(network.send("Network.setBypassServiceWorker", { bypass: true }), 2500);
-        await withBrowserDeadline(network.send("Browser.setDownloadBehavior", { behavior: "deny" }), 2500);
+        await protectBrowserbasePage(page);
       }
       await page.setViewportSize(viewport);
+      const native = Boolean(!login && this.#nativeView);
       let grant: Parameters<PrivateSignIn["allowSubmit"]>[0] | undefined;
       let armed = false, consumed = false;
       const guard = async (route: Route) => {
@@ -253,7 +298,7 @@ export class EmersonAttendedBrowser {
           if (!login) session.entryStop ??= "unexpected_location";
           return stop();
         }
-        if (!login) return route.fallback();
+        if (!login) return !native || nativeSignInTraffic(request, page) ? route.fallback() : stop();
         const method = request.method();
         const body = request.postData() ?? "";
         if (url.origin !== origin || url.searchParams.has("password") || url.searchParams.has("email")) return stop();
@@ -322,13 +367,17 @@ export class EmersonAttendedBrowser {
           else session.entryStop ??= "entry_unavailable";
         }
       };
+      const watchPage = (opened: Page) => { if (opened !== page) void opened.close().catch(() => undefined); };
+      const detachPageWatcher = () => { if (native) context.off("page", watchPage); };
+      const routeScope = login || native ? context : page;
       const cleanup = async () => {
         clearTimeout(timer);
+        detachPageWatcher();
         page.off("response", onResponse);
-        await (login ? context : page).unroute("**/*", guard).catch(() => undefined);
+        await routeScope.unroute("**/*", guard).catch(() => undefined);
       };
       const session: OperatorSession = { id, browser, page, viewport, refused: false, expired: false, privateLogin: !!login,
-        operatorVerification: false, receivedText: false, unsupported: false, checking: false, cleanup };
+        operatorVerification: false, receivedText: false, unsupported: false, checking: false, detachPageWatcher, cleanup };
       const timer = setTimeout(() => {
         session.expired = true;
         void this.#close(session);
@@ -336,9 +385,9 @@ export class EmersonAttendedBrowser {
       timer.unref();
       this.#session = session;
       page.on("response", onResponse);
-      context.on("page", opened => { if (opened !== page) void opened.close().catch(() => undefined); });
-      if (login) await context.routeWebSocket?.("**/*", socket => { void socket.close(); });
-      await (login ? context : page).route("**/*", guard);
+      context.on("page", watchPage);
+      if (login || native) await (login ? context : page).routeWebSocket?.("**/*", socket => { void socket.close(); });
+      await routeScope.route("**/*", guard);
       if (login) {
         // #opening stays set through the full attempt. Never show this tab, even
         // after a rejected password, and never fall back to manual input.
@@ -362,6 +411,7 @@ export class EmersonAttendedBrowser {
       const first = await page.goto(EMERSON_SIGN_IN, { waitUntil: "domcontentloaded", timeout: 25_000 });
       if (!first?.ok() && !session.refused && !session.operatorVerification) session.entryStop ??= "entry_unavailable";
       stage = "frame";
+      if (native && !session.entryStop && !session.refused) session.liveView = await this.#nativeView!(browser);
       return await this.#frame(session);
     } catch (error) {
       if (!login) console.warn("[emerson-operator] Browser open failed", {
@@ -405,6 +455,9 @@ export class EmersonAttendedBrowser {
       session.stage = stage;
       console.info("[emerson-operator] Stage", { id: session.id, stage, ...renderMemory() });
     }
+    if (session.liveView) return { status: "operator", host: "browserbase", liveView: session.liveView,
+      inputAllowed: loginPath(new URL(session.page.url())), ...(session.operatorVerification ? { verificationRequired: true } : {}),
+      width: session.viewport.width, height: session.viewport.height };
     // Direct preview is confined to a verification page in the fresh browser
     // before any text entry. All credential-entry views retain password masking.
     const preview = session.operatorVerification && !session.receivedText;

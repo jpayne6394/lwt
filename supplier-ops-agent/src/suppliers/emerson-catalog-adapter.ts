@@ -1,5 +1,6 @@
 import { EMERSON_SIGN_IN } from "./emerson-public-login-observer.ts";
 import { EmersonAttendedBrowser, type PrivateSignIn, type BrowserRequest, type BrowserReply } from "./emerson-attended-browser.ts";
+import { browserbaseOperatorView } from "./browserbase-attended.ts";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { normalizeSupplierRecord } from "./normalization.ts";
 import { launchEmersonAttendedBrowserRuntime, launchEmersonBrowserRuntime as launchSupplierBrowser } from "./browser-launcher.ts";
@@ -291,8 +292,9 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
       },
       () => { this.#attending = false; },
       (browser, page) => this.#acceptAttendedPage(browser, page),
-      undefined,
+      this.#browserbase ? 420_000 : undefined,
       this.#browserbase,
+      this.#browserbase ? browserbaseOperatorView : undefined,
     );
     if (request.action !== "saved") {
       const reply = await this.#attendedBrowser.handle(request);

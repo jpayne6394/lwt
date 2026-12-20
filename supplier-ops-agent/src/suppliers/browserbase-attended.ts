@@ -5,6 +5,13 @@ const timeoutSeconds = 600;
 const freeMinutes = 60;
 const marginMinutes = 1;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const operatorView = Symbol("Browserbase operator view");
+
+export async function browserbaseOperatorView(browser: Browser): Promise<string> {
+  const read = (browser as Browser & { [operatorView]?: () => Promise<string> })[operatorView];
+  if (!read) throw new BrowserbaseStartError("browserbase_unavailable");
+  return read();
+}
 
 export type BrowserbaseStatus = "browserbase_setup_required" | "browserbase_quota_unavailable"
   | "browserbase_quota_exhausted" | "browserbase_busy" | "browserbase_unavailable";
@@ -97,8 +104,25 @@ export async function launchBrowserbaseAttended(options: {
     const endpoint = providerSocket(created.connectUrl);
     if (!sessionId || !endpoint) throw new BrowserbaseStartError("browserbase_unavailable");
     const browser = await (options.connect ?? connectBrowser)(endpoint);
+    const readOperatorView = async () => {
+      const response = object(await (await call(`/v1/sessions/${sessionId}/debug?expiresIn=480`)).json());
+      const pages = response.pages;
+      // Expose only the one operator tab. The browser-wide debug and CDP
+      // endpoints can also see private tabs and must stay on the server.
+      const value = Array.isArray(pages) && pages.length === 1 ? object(pages[0]).debuggerFullscreenUrl : undefined;
+      if (typeof value === "string" && value.length <= 2048) {
+        const url = new URL(value);
+        if (url.protocol === "https:" && url.hostname.endsWith(".browserbase.com") &&
+            !url.port && !url.username && !url.password) {
+          url.searchParams.set("navbar", "false");
+          return url.href;
+        }
+      }
+      throw new BrowserbaseStartError("browserbase_unavailable");
+    };
     let closing: Promise<void> | undefined;
     return new Proxy(browser, { get(target, property) {
+      if (property === operatorView) return readOperatorView;
       if (property === "close") return (...args: Parameters<Browser["close"]>) => {
         closing ??= Promise.allSettled([target.close(...args), release()]).then(() => undefined);
         return closing;
