@@ -119,7 +119,6 @@ export function createSerializedSupplierBrowserLauncher(launch: (mode?: Supplier
 }
 
 async function launchBrowserProcess(mode = supplierBrowserMode()): Promise<Browser> {
-  if (mode === "browserbase-attended") return launchBrowserbaseAttended();
   let stage: BrowserLaunchStage = "load_playwright";
   try {
     if (process.env.RENDER === "true") process.env.PLAYWRIGHT_BROWSERS_PATH = "0";
@@ -144,6 +143,7 @@ async function launchBrowserProcess(mode = supplierBrowserMode()): Promise<Brows
 }
 
 const serializedLaunch = createSerializedSupplierBrowserLauncher(launchBrowserProcess);
+const serializedBrowserbase = createSerializedSupplierBrowserLauncher(() => launchBrowserbaseAttended());
 export async function launchSupplierBrowser(): Promise<Browser> { return serializedLaunch(); }
 
 export function launchEmersonBrowserRuntime(): Promise<Browser> {
@@ -151,7 +151,8 @@ export function launchEmersonBrowserRuntime(): Promise<Browser> {
 }
 
 export function launchEmersonAttendedBrowserRuntime(): Promise<Browser> {
-  if (process.env.LWT_EMERSON_BROWSER_HOST === "browserbase") return serializedLaunch("browserbase-attended");
+  // A local inventory browser must not evict a verified off-host order tab.
+  if (process.env.LWT_EMERSON_BROWSER_HOST === "browserbase") return serializedBrowserbase("browserbase-attended");
   return serializedLaunch(process.env.RENDER === "true" ? "managed-attended" : supplierBrowserMode());
 }
 
