@@ -2,7 +2,7 @@ import { EMERSON_SIGN_IN } from "./emerson-public-login-observer.ts";
 import { EmersonAttendedBrowser, type PrivateSignIn, type BrowserRequest, type BrowserReply } from "./emerson-attended-browser.ts";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { normalizeSupplierRecord } from "./normalization.ts";
-import { launchEmersonBrowserRuntime as launchSupplierBrowser } from "./browser-launcher.ts";
+import { launchEmersonAttendedBrowserRuntime, launchEmersonBrowserRuntime as launchSupplierBrowser } from "./browser-launcher.ts";
 import type {
   SupplierAdapter,
   SupplierAdapterContext,
@@ -73,6 +73,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   readonly #authenticateSession: EmersonCredentialAuthenticator;
   readonly #now: () => number;
   readonly #launchCartBrowser: typeof launchSupplierBrowser;
+  readonly #launchAttendedBrowser: typeof launchSupplierBrowser;
   #refreshPending?: Promise<void>;
   // The browser lock alone releases before a job's refusal is recorded. The
   // account queue includes that decision and never caches commands or results.
@@ -150,6 +151,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
         return header;
       }, this.#shop));
     this.#launchCartBrowser = config.launchCartBrowserImpl ?? launchSupplierBrowser;
+    this.#launchAttendedBrowser = config.launchCartBrowserImpl ?? launchEmersonAttendedBrowserRuntime;
     this.#fetch = config.fetchImpl ?? fetch;
     this.#renderCatalog = config.renderCatalogImpl ?? ((url, cookie, supplier, observe, session, verifiedPage) =>
       readRenderedEmersonCatalog(url, cookie, supplier, this.#launchCartBrowser, observe, session, verifiedPage, this.#shop));
@@ -275,7 +277,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
       return this.#useInventoryTab(request);
     }
     this.#attendedBrowser ??= new EmersonAttendedBrowser(
-      this.#launchCartBrowser,
+      this.#launchAttendedBrowser,
       () => {
         if (this.#attending || this.#accountTail || this.#refreshPending ||
             this.#shop?.available) return false;

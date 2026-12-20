@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import type { Browser, Page, Route } from "playwright";
 import { classifyEmersonCartRequest } from "./emerson-cart-policy.ts";
 import { EMERSON_SIGN_IN, withBrowserDeadline } from "./emerson-public-login-observer.ts";
@@ -65,6 +66,14 @@ type OperatorSession = {
   stage?: "verification" | "sign_in" | "storefront";
   unsupported: boolean; checking: boolean; cleanup: () => Promise<void>;
 };
+
+function renderMemoryMb(): number | undefined {
+  if (process.env.RENDER !== "true") return;
+  try {
+    const bytes = Number(readFileSync("/sys/fs/cgroup/memory.current", "utf8").trim());
+    if (Number.isFinite(bytes) && bytes > 0) return Math.round(bytes / 1024 ** 2);
+  } catch { /* The host may use a different cgroup layout. */ }
+}
 
 async function verificationPreview(page: Page): Promise<string> {
   const session = await withBrowserDeadline(page.context().newCDPSession(page), 2500);
@@ -190,6 +199,8 @@ export class EmersonAttendedBrowser {
     let browser: Browser | undefined;
     let stage = "launch";
     try {
+      const memoryMb = renderMemoryMb();
+      if (!login && memoryMb !== undefined) console.info("[emerson-operator] Before browser launch", { id, memoryMb });
       browser = await this.#launch();
       stage = "context";
       const context = await browser.newContext({ viewport, deviceScaleFactor: 1, serviceWorkers: "block", acceptDownloads: false });
@@ -371,7 +382,7 @@ export class EmersonAttendedBrowser {
     const stage = session.operatorVerification ? "verification" : loginPath(new URL(session.page.url())) ? "sign_in" : "storefront";
     if (stage !== session.stage) {
       session.stage = stage;
-      console.info("[emerson-operator] Stage", { id: session.id, stage });
+      console.info("[emerson-operator] Stage", { id: session.id, stage, memoryMb: renderMemoryMb() });
     }
     // Direct preview is confined to a verification page in the fresh browser
     // before any text entry. All credential-entry views retain password masking.

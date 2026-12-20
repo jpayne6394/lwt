@@ -1,9 +1,11 @@
 import { chromium, type Browser } from "playwright";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { attendedChromiumArgs } from "../src/suppliers/browser-launcher.ts";
 import { EmersonAttendedBrowser, parseAttendedBrowserRequest } from "../src/suppliers/emerson-attended-browser.ts";
 import { readEmersonEntry, EMERSON_SIGN_IN, projectEmersonEntry } from "../src/suppliers/emerson-public-login-observer.ts";
-const browser=await chromium.launch({executablePath:process.env.CHROMIUM_BIN, headless:true, args:["--host-resolver-rules=MAP * ~NOTFOUND","--disable-background-networking"]});
+const browser=await chromium.launch({executablePath:process.env.CHROMIUM_BIN, headless:true,
+  args:[...attendedChromiumArgs,"--host-resolver-rules=MAP * ~NOTFOUND","--disable-background-networking"]});
 const form='<input type="email"><input type="password"><button>Sign in</button>';
 try {
  for (const width of [1440,390]) for (const [status,html,headers,kind,responder] of [

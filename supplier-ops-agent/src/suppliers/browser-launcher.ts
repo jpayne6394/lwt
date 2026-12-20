@@ -1,6 +1,6 @@
 import type { Browser } from "playwright";
 
-export type SupplierBrowserMode = "managed" | "portable";
+export type SupplierBrowserMode = "managed" | "portable" | "managed-attended";
 type BrowserLaunchStage = "queue" | "load_playwright" | "load_portable" | "extract_portable" | "launch";
 export type BrowserLaunchFailure = "busy" | "timeout" | "binary_busy" | "binary_missing" | "permission_denied"
   | "missing_dependency" | "resource_unavailable" | "browser_closed" | "other";
@@ -30,16 +30,25 @@ export function browserLaunchFailure(error: unknown): BrowserLaunchFailure {
   return "other";
 }
 
-function startupFailure(stage: BrowserLaunchStage, error: unknown): SupplierBrowserLaunchError {
+function startupFailure(stage: BrowserLaunchStage, error: unknown, mode = supplierBrowserMode()): SupplierBrowserLaunchError {
   const failure = error instanceof SupplierBrowserLaunchError ? error : new SupplierBrowserLaunchError(stage, browserLaunchFailure(error));
   console.warn("[supplier-browser] startup failed", { stage: failure.stage, category: failure.category,
-    mode: supplierBrowserMode(), platform: process.platform, architecture: process.arch });
+    mode, platform: process.platform, architecture: process.arch });
   return failure;
 }
 
 export function supplierBrowserMode(platform = process.platform): SupplierBrowserMode {
   return platform === "linux" ? "portable" : "managed";
 }
+
+// Render's existing attended Chromium shares a 512 MB instance with the worker.
+// Retain the standard renderer isolation and network/verification behavior.
+export const attendedChromiumArgs = [
+  "--disable-gpu",
+  "--renderer-process-limit=2",
+  "--num-raster-threads=1",
+  "--js-flags=--max-old-space-size=128 --max-semi-space-size=4",
+];
 
 // Let a verified tab stay open only while this launcher has no other jobs.
 // A new job always gets an isolated process after the idle one closes.
@@ -68,7 +77,7 @@ export function createSerializedSupplierBrowserLauncher(launch: (mode?: Supplier
       })]);
     } catch (error) {
       release();
-      throw startupFailure("queue", error);
+      throw startupFailure("queue", error, mode);
     } finally { clearTimeout(timeout); waiting--; }
     let browser: Browser;
     try { browser = await launch(mode); }
@@ -113,11 +122,12 @@ async function launchBrowserProcess(mode = supplierBrowserMode()): Promise<Brows
   try {
     if (process.env.RENDER === "true") process.env.PLAYWRIGHT_BROWSERS_PATH = "0";
     const { chromium: playwrightChromium } = await import("playwright");
-    if (mode === "managed") {
+    if (mode !== "portable") {
       stage = "launch";
       // Match the full managed browser installed at build time. No alternate
       // executable, identity changes or automatic fallback on refusal.
-      return await playwrightChromium.launch({ channel: "chromium", headless: true, timeout: 45_000 });
+      return await playwrightChromium.launch({ channel: "chromium", headless: true, timeout: 45_000,
+        ...(mode === "managed-attended" ? { args: attendedChromiumArgs } : {}) });
     }
     stage = "load_portable";
     const { default: portableChromium } = await import("@sparticuz/chromium");
@@ -127,7 +137,7 @@ async function launchBrowserProcess(mode = supplierBrowserMode()): Promise<Brows
     stage = "launch";
     return await playwrightChromium.launch({ args: portableChromium.args, executablePath, headless: true, timeout: 45_000 });
   } catch (error) {
-    throw startupFailure(stage, error);
+    throw startupFailure(stage, error, mode);
   }
 }
 
@@ -136,6 +146,10 @@ export async function launchSupplierBrowser(): Promise<Browser> { return seriali
 
 export function launchEmersonBrowserRuntime(): Promise<Browser> {
   return serializedLaunch(process.env.RENDER === "true" ? "managed" : supplierBrowserMode());
+}
+
+export function launchEmersonAttendedBrowserRuntime(): Promise<Browser> {
+  return serializedLaunch(process.env.RENDER === "true" ? "managed-attended" : supplierBrowserMode());
 }
 
 /**
