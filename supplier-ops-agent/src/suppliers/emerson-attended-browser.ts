@@ -67,11 +67,16 @@ type OperatorSession = {
   unsupported: boolean; checking: boolean; cleanup: () => Promise<void>;
 };
 
-function renderMemoryMb(): number | undefined {
+function renderMemory() {
   if (process.env.RENDER !== "true") return;
   try {
     const bytes = Number(readFileSync("/sys/fs/cgroup/memory.current", "utf8").trim());
-    if (Number.isFinite(bytes) && bytes > 0) return Math.round(bytes / 1024 ** 2);
+    if (!Number.isFinite(bytes) || bytes <= 0) return;
+    const mb = (size: number) => Math.round(size / 1024 ** 2);
+    const stats = readFileSync("/sys/fs/cgroup/memory.stat", "utf8");
+    const inactiveCache = /^inactive_file (\d+)$/m.exec(stats);
+    return { memoryMb: mb(bytes), nodeRssMb: mb(process.memoryUsage.rss()),
+      ...(inactiveCache ? { inactiveCacheMb: mb(Number(inactiveCache[1])) } : {}) };
   } catch { /* The host may use a different cgroup layout. */ }
 }
 
@@ -199,8 +204,8 @@ export class EmersonAttendedBrowser {
     let browser: Browser | undefined;
     let stage = "launch";
     try {
-      const memoryMb = renderMemoryMb();
-      if (!login && memoryMb !== undefined) console.info("[emerson-operator] Before browser launch", { id, memoryMb });
+      const memory = renderMemory();
+      if (!login && memory) console.info("[emerson-operator] Before browser launch", { id, ...memory });
       browser = await this.#launch();
       stage = "context";
       const context = await browser.newContext({ viewport, deviceScaleFactor: 1, serviceWorkers: "block", acceptDownloads: false });
@@ -382,7 +387,7 @@ export class EmersonAttendedBrowser {
     const stage = session.operatorVerification ? "verification" : loginPath(new URL(session.page.url())) ? "sign_in" : "storefront";
     if (stage !== session.stage) {
       session.stage = stage;
-      console.info("[emerson-operator] Stage", { id: session.id, stage, memoryMb: renderMemoryMb() });
+      console.info("[emerson-operator] Stage", { id: session.id, stage, ...renderMemory() });
     }
     // Direct preview is confined to a verification page in the fresh browser
     // before any text entry. All credential-entry views retain password masking.

@@ -10,5 +10,7 @@ startServer(runtime.serverContext, {
 // Supplier reads and cart builds are staff-initiated. Waking the service must never schedule a sync.
 
 console.log(`Supplier Ops Agent listening on http://${runtime.config.host}:${runtime.config.port}`);
-startSupplierBrowserPrewarm();
+// The managed Emerson browser is installed at build time. On Render, do not
+// also extract and start the portable browser before any supplier asks for it.
+if (process.env.RENDER !== "true") startSupplierBrowserPrewarm();
 
