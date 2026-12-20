@@ -1,6 +1,7 @@
 import type { Browser } from "playwright";
+import { launchBrowserbaseAttended } from "./browserbase-attended.ts";
 
-export type SupplierBrowserMode = "managed" | "portable" | "managed-attended";
+export type SupplierBrowserMode = "managed" | "portable" | "managed-attended" | "browserbase-attended";
 type BrowserLaunchStage = "queue" | "load_playwright" | "load_portable" | "extract_portable" | "launch";
 export type BrowserLaunchFailure = "busy" | "timeout" | "binary_busy" | "binary_missing" | "permission_denied"
   | "missing_dependency" | "resource_unavailable" | "browser_closed" | "other";
@@ -118,6 +119,7 @@ export function createSerializedSupplierBrowserLauncher(launch: (mode?: Supplier
 }
 
 async function launchBrowserProcess(mode = supplierBrowserMode()): Promise<Browser> {
+  if (mode === "browserbase-attended") return launchBrowserbaseAttended();
   let stage: BrowserLaunchStage = "load_playwright";
   try {
     if (process.env.RENDER === "true") process.env.PLAYWRIGHT_BROWSERS_PATH = "0";
@@ -149,6 +151,7 @@ export function launchEmersonBrowserRuntime(): Promise<Browser> {
 }
 
 export function launchEmersonAttendedBrowserRuntime(): Promise<Browser> {
+  if (process.env.LWT_EMERSON_BROWSER_HOST === "browserbase") return serializedLaunch("browserbase-attended");
   return serializedLaunch(process.env.RENDER === "true" ? "managed-attended" : supplierBrowserMode());
 }
 

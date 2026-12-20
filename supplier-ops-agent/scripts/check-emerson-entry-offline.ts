@@ -46,7 +46,7 @@ try {
  assert.equal(parseAttendedBrowserRequest({...fast,action:"input"}),undefined);
  assert.equal(parseAttendedBrowserRequest({...fast,input:{kind:"text",text:"a".repeat(41)}}),undefined);
  assert.equal(parseAttendedBrowserRequest({...fast,input:{kind:"text",text:"a\nb"}}),undefined);
- for (const viewport of ["wide", "compact"] as const) {
+ for (const remote of [false, true]) for (const viewport of ["wide", "compact"] as const) {
    let confirmCalls = 0;
    let documents = 0;
    let hardRefusal = false;
@@ -75,6 +75,10 @@ try {
          body:first ? entry : form + '<script>document.querySelector("button").onclick=()=>location.assign("/shop");</script>',
        });
      });
+     if (remote) {
+       operatorPage = await context.newPage();
+       return { contexts: () => [context], close: async () => context.close() } as unknown as Browser;
+     }
      return {
        newContext:async () => ({
          newPage:async () => (operatorPage = await context.newPage()),
@@ -88,13 +92,14 @@ try {
    const control = new EmersonAttendedBrowser(launch,()=>true,()=>{},async()=>{
      confirmCalls++;
      return "handed_off";
-   });
+   }, undefined, remote);
    const id = randomUUID();
    try {
      const open = await control.handle({id,action:"open",viewport});
      assert.equal(open.status,"operator");
      assert.equal(open.inputAllowed,true);
      assert.equal(open.verificationRequired,true);
+     assert.equal(open.host,remote ? "browserbase" : undefined);
      assert.equal(open.width,viewport === "wide" ? 960 : 420);
      assert.match(open.frame ?? "", /^\/9j\//);
      assert.equal(await operatorPage!.evaluate(() => document.fonts.status), "loading");
@@ -159,7 +164,8 @@ try {
      assert.deepEqual(await handoff,{status:"handed_off"});
      assert.equal(confirmCalls,1);
      confirmCalls = 0;
-     console.log({viewport, operatorVerification:true, normalForm:true, inputsAcknowledgedWithoutImages:3, slowFrameHandoff:true, prematureHandoff:false});
+     console.log({viewport, providerDefaultContext:remote, operatorVerification:true, normalForm:true,
+       inputsAcknowledgedWithoutImages:3, slowFrameHandoff:true, prematureHandoff:false});
    } finally {
      releaseFrame?.();
      releaseFont?.();

@@ -74,6 +74,7 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   readonly #now: () => number;
   readonly #launchCartBrowser: typeof launchSupplierBrowser;
   readonly #launchAttendedBrowser: typeof launchSupplierBrowser;
+  readonly #browserbase: boolean;
   #refreshPending?: Promise<void>;
   // The browser lock alone releases before a job's refusal is recorded. The
   // account queue includes that decision and never caches commands or results.
@@ -117,7 +118,9 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
     this.supplier = supplier;
     this.#catalogUrls = config.catalogUrls?.length ? config.catalogUrls : [DEFAULT_CATALOG_URL];
     this.#signedInCatalog = config.signedInCatalog === true;
-    this.#session = new EmersonSessionMemory(cleanString(config.cookieHeader) || undefined);
+    this.#browserbase = supplier.id === "emerson-ecologics" && process.env.LWT_EMERSON_BROWSER_HOST === "browserbase";
+    this.#attendedOnly = this.#browserbase;
+    this.#session = new EmersonSessionMemory(this.#browserbase ? undefined : cleanString(config.cookieHeader) || undefined);
     this.#username = cleanString(config.username) || undefined;
     this.#password = config.password?.trim() ? config.password : undefined;
     this.#now = config.nowImpl ?? Date.now;
@@ -288,6 +291,8 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
       },
       () => { this.#attending = false; },
       (browser, page) => this.#acceptAttendedPage(browser, page),
+      undefined,
+      this.#browserbase,
     );
     if (request.action !== "saved") {
       const reply = await this.#attendedBrowser.handle(request);
@@ -508,12 +513,13 @@ export class EmersonCatalogSupplierAdapter implements SupplierAdapter {
   /** Staff-initiated account proof on the shared orders adapter. No product, Add or shipping input. */
   async verifyOrdersAccess(observe: ObserveSignIn) {
     if (!this.#signedInCatalog || !this.#canAuthenticate()) return "auth_required" as const;
+    if (this.#browserbase && !this.#shop?.available) return "auth_required" as const;
     if (this.#accountTail || this.#attending || this.#shop?.parked) return "unavailable" as const;
     return this.#ordered(async () => {
       // Only this explicit staff operation may recheck a previously denied
       // orders account. Never turn a timer, inspection or health read into consent.
       this.#attending = true;
-      this.#attendedOnly = false;
+      this.#attendedOnly = this.#browserbase;
       const held = this.#needsReview ? this.#renewalFailure : undefined;
       if (held && held.retryAt <= this.#now()) {
         this.#needsReview = false;

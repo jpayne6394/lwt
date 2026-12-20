@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import type { Browser, Page, Route } from "playwright";
+import { BrowserbaseStartError, type BrowserbaseStatus } from "./browserbase-attended.ts";
 import { classifyEmersonCartRequest } from "./emerson-cart-policy.ts";
 import { EMERSON_SIGN_IN, withBrowserDeadline } from "./emerson-public-login-observer.ts";
 
@@ -16,9 +17,10 @@ export type BrowserRequest = { id: string; action: "open"; viewport: "wide" | "c
   | { id: string; action: "view" | "handoff" | "close" | "saved" | "recheck" }
   | { id: string; action: "input" | "input_fast"; input: BrowserInput };
 type EntryStop = "entry_denied" | "entry_challenge" | "entry_rate_limited" | "unexpected_location" | "entry_unavailable";
-export type BrowserStatus = EntryStop | "recheck_available" | "inventory_ready" | "configuration_mismatch" | "identity_unconfirmed" | "operator" | "handed_off" | "closed" | "blocked" | "busy" | "unavailable"
+export type BrowserStatus = EntryStop | BrowserbaseStatus | "recheck_available" | "inventory_ready" | "configuration_mismatch" | "identity_unconfirmed" | "operator" | "handed_off" | "closed" | "blocked" | "busy" | "unavailable"
   | "sign_in_incomplete" | "account_mismatch" | "unsupported_sign_in" | "input_applied";
-export type BrowserReply = { status: BrowserStatus; frame?: string; inputAllowed?: boolean; verificationRequired?: true; width?: number; height?: number };
+export type BrowserReply = { status: BrowserStatus; frame?: string; inputAllowed?: boolean; verificationRequired?: true; width?: number;
+  height?: number; host?: "browserbase" };
 // Private callback, never part of the browser request. There is no input or frame
 // channel for the saved-login operation, including while a view is reconnecting.
 export type PrivateSignIn = {
@@ -104,18 +106,21 @@ export class EmersonAttendedBrowser {
   readonly #release: () => void;
   readonly #confirm: Confirm;
   readonly #durationMs: number;
+  readonly #browserbase: boolean;
   constructor(
     launch: () => Promise<Browser>,
     reserve: () => boolean,
     release: () => void,
     confirm: Confirm,
     durationMs = 300_000,
+    browserbase = false,
   ) {
     this.#launch = launch;
     this.#reserve = reserve;
     this.#release = release;
     this.#confirm = confirm;
     this.#durationMs = durationMs;
+    this.#browserbase = browserbase;
   }
 
   async handle(request: BrowserRequest, login?: SavedLogin): Promise<BrowserReply> {
@@ -208,8 +213,19 @@ export class EmersonAttendedBrowser {
       if (!login && memory) console.info("[emerson-operator] Before browser launch", { id, ...memory });
       browser = await this.#launch();
       stage = "context";
-      const context = await browser.newContext({ viewport, deviceScaleFactor: 1, serviceWorkers: "block", acceptDownloads: false });
-      const page = await context.newPage();
+      const context = this.#browserbase ? browser.contexts()[0]
+        : await browser.newContext({ viewport, deviceScaleFactor: 1, serviceWorkers: "block", acceptDownloads: false });
+      const page = this.#browserbase ? context?.pages()[0] : await context.newPage();
+      if (!context || !page) throw new Error("Operator browser is unavailable");
+      if (this.#browserbase) {
+        if (browser.contexts().length !== 1 || context.pages().length !== 1 || page.url() !== "about:blank")
+          throw new Error("Unexpected initial browser state");
+        // Keep the route guard in control of supplier traffic even when
+        // Browserbase restored a context with a registered service worker.
+        const network = await withBrowserDeadline(context.newCDPSession(page), 2500);
+        await withBrowserDeadline(network.send("Network.setBypassServiceWorker", { bypass: true }), 2500);
+        await withBrowserDeadline(network.send("Browser.setDownloadBehavior", { behavior: "deny" }), 2500);
+      }
       await page.setViewportSize(viewport);
       let grant: Parameters<PrivateSignIn["allowSubmit"]>[0] | undefined;
       let armed = false, consumed = false;
@@ -356,7 +372,7 @@ export class EmersonAttendedBrowser {
       if (this.#session?.id === id && this.#session.entryStop) return await this.#stop(this.#session);
       if (this.#session?.id === id) await this.#close(this.#session);
       else { await browser?.close().catch(() => undefined); this.#release(); }
-      return { status: "unavailable" };
+      return { status: error instanceof BrowserbaseStartError ? error.status : "unavailable" };
     } finally { this.#opening = undefined; }
   }
 
@@ -402,6 +418,7 @@ export class EmersonAttendedBrowser {
     // The sign-in form can navigate or be challenged while a frame is being captured.
     if (this.#session !== session || await this.#denied(session)) return this.#stop(session);
     return { status: "operator", frame, inputAllowed: loginPath(new URL(session.page.url())),
+      ...(this.#browserbase ? { host: "browserbase" } : {}),
       ...(session.operatorVerification ? { verificationRequired: true } : {}),
       width: session.viewport.width, height: session.viewport.height };
   }
